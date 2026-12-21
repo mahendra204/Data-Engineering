@@ -1,4 +1,4 @@
-This guide walks you through setting up a fully functional **Spark Cluster** with **Spark Master**, **Spark Worker**, and **Jupyter Notebook** using Docker.
+This folder defines a local Spark 3.5.1 standalone master/worker cluster and JupyterLab service with Docker Compose. It also includes a CSV Spark job and sample input data. This is a local development setup, not a cloud deployment.
 
 ---
 
@@ -46,7 +46,7 @@ git clone https://github.com/manisnitt/spark_local_setup.git
 Inside the project folder, run:
 
 ```
-docker-compose down && docker-compose up -d --build
+docker compose up -d --build
 ```
 
 This will:
@@ -82,26 +82,35 @@ docker exec -it spark-master /opt/spark/bin/spark-submit /opt/spark-app/job.py
 
 ### **1. Launch Jupyter Notebook with Spark**
 
-Open the following link in your browser:
+Open JupyterLab at `http://localhost:8888/lab`.
 
 ```
-http://localhost:8888/lab?
-```
-
-You can now create notebooks that use Spark.
+The Compose configuration disables the Jupyter token. Keep this service bound to a trusted local machine; do not expose its port to an untrusted network.
 
 ### **2. Adjust Spark Worker Memory**
 
 If your system does not have enough RAM, you can lower memory allocation.
 
-Edit `docker-compose.yml`:
+Edit `docker-compose.yaml`:
 
 ```
 SPARK_WORKER_MEMORY=8G
 ```
 
-Set it to a smaller value if needed, for example:
+The checked-in worker is configured for 8 cores and 8 GB. Set lower values to fit your machine, for example:
 
 ```
 SPARK_WORKER_MEMORY=4G
 ```
+
+## Included Spark job
+
+`app/job.py` reads `/opt/spark-data/input/data.csv` and writes Spark CSV output under `/opt/spark-data/output/result`. Run it from this folder with:
+
+```bash
+docker exec -it spark-master /opt/spark/bin/spark-submit /opt/spark-app/job.py
+```
+
+The job intentionally waits after writing output, so the command remains attached for a long time. The notebook and sample job are examples; execution has not been verified on another host.
+
+The setup is based on [manisnitt/spark_local_setup](https://github.com/manisnitt/spark_local_setup).

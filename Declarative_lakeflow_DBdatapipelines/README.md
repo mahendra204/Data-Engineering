@@ -1,10 +1,8 @@
-# End-to-End Data Engineering: Declarative Data Pipelines
-
-[![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+# Declarative Data Pipeline Examples
 [![Python Version](https://img.shields.io/badge/python-3.8%2B-green.svg)](https://www.python.org/)
 [![Databricks](https://img.shields.io/badge/databricks-compatible-green.svg)](https://databricks.com/)
 
-A comprehensive, production-ready data pipeline implementation using **Databricks Delta Live Tables (DLT)** and **Apache Spark** with the medallion architecture (Bronze → Silver → Gold) for enterprise e-commerce data processing.
+This folder contains Databricks and Spark examples, including an e-commerce DLT pipeline, separate layer modules, SQL transformations, notebooks, and a second Spark Lakeflow example. The examples are not a single, verified deployment: their schemas, table names, and file locations differ. Treat the code as a learning/reference project, not a production-ready pipeline.
 
 ## 📋 Project Overview
 
@@ -15,9 +13,8 @@ This project demonstrates a complete end-to-end data engineering solution with:
 ✅ **Data Quality Expectations** with built-in validation  
 ✅ **Spark Lakeflow Implementation** for scalable processing  
 ✅ **Comprehensive Data Models** for e-commerce scenarios  
-✅ **Production-Ready Code** with error handling & monitoring  
-✅ **Complete Sample Datasets** with realistic data  
-✅ **Analytics Notebooks** for business insights  
+**Sample data:** no CSV input files are checked in; a generator is included in `project_Declarativedatapipeline/`.  
+**Analytics notebooks:** setup, CSV loading, and analytics examples are in `notebooks/`; the code variants have differing assumptions.  
 
 ## 🏗️ Architecture Overview
 
@@ -51,35 +48,27 @@ This project demonstrates a complete end-to-end data engineering solution with:
 ### Directory Structure
 
 ```
-declarative_datapipelines/
-├── data/                          # Sample e-commerce data
-│   ├── customers.csv             # 100 customer records
-│   ├── products.csv              # 50 product records
-│   └── orders.csv                # 300 order transactions
-│
-├── src/                          # Core source code
-│   ├── dlt_pipeline.py          # 🔥 Main DLT pipeline (500+ lines)
-│   ├── spark_lakeflow_pipeline.py # Spark Lakeflow impl (550+ lines)
-│   ├── sample_data_generator.py  # Realistic data generator
-│   ├── utils.py                 # Utilities & helpers
-│   ├── config.py                # Configuration management
-│   └── transformations.sql      # SQL transformations
-│
-├── notebooks/                     # Databricks notebooks
-│   ├── 01_Setup.py              # Environment initialization
-│   ├── 02_LoadSampleData.py     # Data loading & ingestion
-│   └── 03_Analytics.py          # Analytics & insights
-│
-├── tests/                        # Unit tests
-│   └── test_pipeline.py
-│
-├── requirements.txt              # Python dependencies
-├── README.md                    # This file
-├── .gitignore                   # Git configuration
-├── PIPELINE_CONFIG.md           # Detailed config guide
-├── metadata.json                # Project metadata
-└── LICENSE                      # MIT License
+Declarative_lakeflow_DBdatapipelines/
+├── notebooks/                    # Setup, CSV loading, and analytics
+├── project_Declarativedatapipeline/
+│   ├── dlt_pipeline.py           # E-commerce DLT definitions
+│   ├── landing_layer.py          # Landing-layer example
+│   ├── bronze_layer.py           # Bronze-layer example
+│   ├── silver_layer.py           # Silver and CDC examples
+│   ├── gold_layer.py             # Gold-layer example
+│   ├── sample_data_generator.py  # Generates local e-commerce CSVs
+│   └── transformations.sql       # Separate SQL transforms
+├── sample_dltspipes/
+│   ├── spark_lakeflow_pipeline.py
+│   ├── config.py
+│   └── src/                      # Layer modules for this example
+├── tests/test_pipeline.py        # Includes placeholder assertions
+├── requirements.txt
+├── PIPELINE_CONFIG.md
+└── metadata.json
 ```
+
+There is no top-level `data/` or `src/` directory, nor a `DOC_SCHEMAS.md` or `LICENSE` file. The project metadata labels the license MIT, but no license text is included.
 
 ## 🗂️ Data Layers Details
 
@@ -119,23 +108,16 @@ declarative_datapipelines/
 
 ## 📊 Sample Data
 
-The project includes realistic e-commerce sample data:
-
-- **100 Customers** across 15 US cities and 10 countries
-- **50 Products** across 9 product categories
-- **300 Orders** spanning 6-month period with order statuses
-
-Sample data is generated automatically via `sample_data_generator.py`
+No e-commerce CSVs are checked in. `project_Declarativedatapipeline/sample_data_generator.py` defaults to 1,000 customers, 500 products, and 5,000 orders; it writes `customers.csv`, `products.csv`, and `orders.csv` beneath its output directory (default `data` relative to the current working directory). The banking-oriented layer modules use different fields and should not be assumed to consume these files.
 
 ## 🚀 Getting Started
 
 ### Prerequisites
 
 ```bash
-- Python 3.8 or higher
-- Databricks workspace (Community or Enterprise)
-- Git for version control
-- Apache Spark 3.5+
+Python 3.8 or higher and dependencies from requirements.txt for local generation/tests
+Databricks workspace/runtime for the notebooks and DLT code
+Git, if cloning the repository
 ```
 
 ### Quick Start
@@ -144,7 +126,7 @@ Sample data is generated automatically via `sample_data_generator.py`
 
 ```bash
 git clone https://github.com/mahendra204/Data-Engineering.git
-cd declarative_datapipelines
+cd Data-Engineering/Declarative_lakeflow_DBdatapipelines
 ```
 
 #### 2. Install Dependencies
@@ -156,48 +138,23 @@ pip install -r requirements.txt
 #### 3. Generate Sample Data
 
 ```bash
-python src/sample_data_generator.py
+cd project_Declarativedatapipeline
+python sample_data_generator.py
 ```
 
-Generate sample data will create CSV files in `data/` directory.
+This creates the three CSV files in `project_Declarativedatapipeline/data/` when run from that directory.
 
 #### 4. Deploy to Databricks
 
-**Option A: Using Databricks CLI**
-
-```bash
-# Create workspace folders
-databricks workspace mkdirs /Shared/declarative_pipelines
-
-# Upload source files
-databricks workspace import src/ /Shared/declarative_pipelines/src --language PYTHON
-
-# Upload notebooks
-databricks workspace import notebooks/ /Shared/declarative_pipelines/notebooks --language PYTHON
-
-# Upload data
-databricks dbfs cp data/ dbfs:/data --recursive
-```
-
-**Option B: Using Databricks UI**
-
-1. Create a cluster in your Databricks workspace
-2. Create notebooks from files in `notebooks/` folder
-3. Upload CSV files to `/dbfs/data/`
-4. Run notebooks in order:
-   - 01_Setup
-   - 02_LoadSampleData
-   - 03_Analytics
+There is no deployment bundle or checked-in CLI configuration. For a manual trial, generate CSVs from `project_Declarativedatapipeline/`, upload them to `/dbfs/data/`, and import the notebooks/code into a Databricks workspace. Run `notebooks/01_Setup.py` before `notebooks/02_LoadSampleData.py`. The DLT file and analytics notebook have differing table assumptions, so inspect their inputs and outputs before attempting an end-to-end run. External cloud execution is unverified.
 
 ### Creating DLT Pipeline
 
 1. In Databricks UI, go to **Workflows** → **Delta Live Tables**
 2. Create new pipeline:
    - **Name**: `ecommerce_declarative_pipeline`
-   - **Notebook**: Point to `src/dlt_pipeline.py`
-   - **Target Catalog**: `main`
-   - **Target Schema**: `pipeline_tables`
-3. Click **Start** to run pipeline
+  - **Source**: Import `project_Declarativedatapipeline/dlt_pipeline.py` and configure its input and catalog/schema paths.
+3. Review the source, permissions, and target before starting a cloud run; this deployment path is unverified.
 
 ## 💻 Code Examples
 
@@ -284,11 +241,13 @@ The pipeline generates the following analytics:
 
 ## 🧪 Testing
 
-Run the test suite:
+Run the checked-in test file with:
 
 ```bash
-pytest tests/ -v --cov=src
+pytest tests/ -v
 ```
+
+The checked-in tests contain placeholder assertions and do not prove that either cloud pipeline runs.
 
 ## 📝 Configuration
 
@@ -605,7 +564,7 @@ Run unit tests:
 
 ```bash
 pytest tests/ -v
-pytest tests/ --cov=src/
+pytest tests/ -v
 ```
 
 ## 🔧 Configuration

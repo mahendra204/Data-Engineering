@@ -1,6 +1,6 @@
 # Postgres → GCS → BigQuery Data Pipeline
 
-End-to-end data pipeline using **Cloud Composer (Airflow)**, **Dataproc (Spark)**, **GCS**, and **BigQuery**.
+Prototype for a PostgreSQL-to-GCS-to-BigQuery pipeline, with Airflow orchestration and Dataproc Spark processing. The checked-in DAG is PostgreSQL-only; the README's architecture should not be read as evidence that a cloud deployment has run successfully.
 
 ```
 PostgreSQL ──► GCS (raw Parquet) ──► Dataproc Spark ──► GCS (processed) ──► BigQuery
@@ -47,6 +47,8 @@ pipeline/
 └── requirements.txt
 ```
 
+The deployment and cloud execution path is unverified. In particular, the DAG builds per-table Dataproc job URIs such as `transform_orders.py`, but the repository contains only `spark_jobs/transform_generic.py`; those URIs do not match the checked-in filename. The README's Terraform backend also references a pre-existing `my-tf-state-bucket`, which is not provisioned by this configuration. Resolve these prerequisites before attempting a deployment.
+
 ---
 
 ## Pipeline DAG Flow
@@ -82,10 +84,13 @@ start
 - Terraform >= 1.5
 - `gcloud` CLI authenticated
 - Postgres instance accessible from GCP (Cloud SQL or external with VPC peering)
+- A pre-created Terraform state bucket matching the `backend "gcs"` bucket in `terraform/main.tf`
 
 ---
 
 ## Setup
+
+`terraform apply` provisions billable cloud resources, including Cloud Composer and storage. Review the plan, IAM permissions, and lifecycle rules before applying; the configured raw-data lifecycle deletes objects after 90 days. No external GCP execution has been verified.
 
 ### 1. Provision Infrastructure
 

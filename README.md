@@ -82,29 +82,12 @@ This repository contains practical implementations of various data engineering c
      - `depart_info.txt` - Department information
    - **Key Skills:** Data sourcing, Sample data generation
 
-### 6. **Declarative Lakeflow DB Data Pipelines** 🏛️
-   - **Path:** `Declarative_lakeflow_DBdatapipelines/`
-   - **Type:** Production-Ready Databricks DLT Pipeline
-   - **Description:** Enterprise-grade data lakehouse implementation with Databricks Delta Live Tables (DLT) and medallion architecture
-   - **Architecture:**
-     - **Bronze Layer:** Raw data ingestion and storage
-     - **Silver Layer:** Data cleaning, deduplication, and standardization
-     - **Gold Layer:** Business-ready analytics and reporting tables
-   - **Key Components:**
-     - `bronze_layer.py` - Raw data ingestion
-     - `silver_layer.py` - Data cleaning and transformations
-     - `gold_layer.py` - Analytics-ready datasets
-     - `landing_layer.py` - Data landing zone
-     - `dlt_pipeline.py` - Main DLT pipeline definition
-     - `sample_data_generator.py` - Test data generation
-     - `transformations.sql` - SQL transformation logic
-     - `utils.py` - Utility functions
-     - `requirements.txt` - Python dependencies
-     - `PIPELINE_CONFIG.md` - Detailed configuration documentation
-     - `metadata.json` - Pipeline metadata
-     - `notebooks/` - Setup, data loading, and analytics notebooks
-     - `tests/` - Test suite
-   - **Key Skills:** Medallion Architecture, Data Quality, Databricks, DLT, Spark SQL
+### 6. **Declarative Lakeflow DB Data Pipelines**
+    - **Path:** `Declarative_lakeflow_DBdatapipelines/`
+    - **Type:** Databricks/Spark reference code and notebooks
+    - **Description:** Contains separate e-commerce and banking-oriented pipeline examples. The top-level notebooks and `project_Declarativedatapipeline/` contain overlapping, not fully aligned examples; no sample CSV data or top-level `src/` directory is checked in.
+    - **Key files:** `project_Declarativedatapipeline/` (layer modules, DLT pipeline, generator, SQL), `sample_dltspipes/` (Spark Lakeflow implementation and config), `notebooks/`, `PIPELINE_CONFIG.md`, and `tests/`.
+    - The README in that folder documents the current limitations and expected manual setup.
 
 ### 7. **Fashion Retail Sales Analysis** 👗
    - **Path:** `Fashion Retail Salesl/`
@@ -178,6 +161,15 @@ This repository contains practical implementations of various data engineering c
 | **SQL** | Declarative Pipelines, BigQuery | Data Transformation |
 | **Docker** | Airflow | Containerization |
 
+### Other project folders
+
+- `declarative_Datapipelines_Claude/` and `proj_cl_dbtogcp/iam-etl-pipeline/` contain separate Airflow/GCP pipeline prototypes.
+- `sparksetup/spark_local_setup-main/` contains a Docker Compose Spark master/worker and Jupyter setup.
+- `Fashion Retail Salesl/`, `pyspark_Scripting_learn/`, and `IPL_auction_data_ELT/` contain Spark notebooks and analysis material.
+- `GCP_Projects/`, `GCP_pubsub/`, and `cloudstore_to_bigquery/` contain cloud integration examples.
+
+Cloud, Databricks, and Docker workflows have not been executed or verified as external deployments from this checkout. Review project-specific configuration, credentials, and possible cloud charges before running them.
+
 ---
 
 ## 🚀 Quick Start
@@ -194,7 +186,7 @@ This repository contains practical implementations of various data engineering c
 1. **Clone the repository:**
    ```bash
    git clone <repository-url>
-   cd data_engineering
+   cd Data-Engineering
    ```
 
 2. **Create a virtual environment:**
@@ -203,15 +195,17 @@ This repository contains practical implementations of various data engineering c
    source venv/bin/activate  # On Windows: venv\Scripts\activate
    ```
 
-3. **Install basic dependencies:**
+3. **Install dependencies for notebook-based examples:**
    ```bash
-   pip install pandas numpy jupyter pyspark
+   pip install pandas numpy jupyter
    ```
+   Projects have different dependencies; install the relevant project's requirements file when one is provided. PySpark, Airflow, Databricks, and GCP examples require additional setup described in their own folders.
 
 4. **For Airflow projects:**
    ```bash
-   pip install apache-airflow
-   # Or use Docker: docker-compose up (in Airflow folder)
+   # Review the selected project's Docker Compose configuration first.
+   cd Airflow
+   docker compose up -d
    ```
 
 5. **For GCP projects:**
@@ -226,7 +220,7 @@ This repository contains practical implementations of various data engineering c
 ### Getting Started Path
 
 **For Beginners:**
-1. Start with `A Data Engineering Project/` → Learn data loading and basic transformations
+1. Start with `A DataEngineeringProject/` → Learn data loading and basic transformations
 2. Move to `DataPipeLines/` → Understand ETL concepts
 3. Explore `datasets/` → Work with sample data
 

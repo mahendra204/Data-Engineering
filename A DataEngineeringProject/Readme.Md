@@ -1,3 +1,13 @@
-Given sales data of a one of e-commerce organization. It is given customers, orders, orderitems, products, and payments details. We need to create multiple reports by considering all these tables. 
-I have done EDA and data engineering work to create different reports. All you can see from the notebook i have attached.
+# E-commerce Data Analysis Notebook
+
+This folder contains a pandas notebook exploring an e-commerce dataset across customers, orders, order items, payments, and products. The analysis combines the tables to calculate customer, order, and delivery-related summaries; it is an interactive analysis, not a scheduled pipeline.
+
+## Files
+
+- `A Data Engineering Project.ipynb` - notebook for loading the CSVs, exploratory analysis, and derived summaries.
+- `Customers.csv`, `Orders.csv`, `OrderItems.csv`, `Payments.csv`, and `Products.csv` - input tables used by the notebook.
+
+## Run
+
+Open the notebook in Jupyter or VS Code with the Python and Jupyter extensions available. Install `pandas` and `numpy` in the selected environment, then run the cells in order. The notebook reads CSV paths from its working directory, so open it with this folder as the working directory. The notebook has not been verified end to end in this environment.
 

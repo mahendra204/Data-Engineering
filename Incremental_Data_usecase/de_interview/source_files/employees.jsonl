@@ -1,0 +1,5 @@
+{"EmployeeId":1001,"FirstName":"Aarav","LastName":"Sharma","Department":"Engineering","Salary":85000.00,"UpdatedAt":"2026-12-21T09:00:00+00:00"}
+{"EmployeeId":1002,"FirstName":"Meera","LastName":"Rao","Department":"Finance","Salary":72000.00,"UpdatedAt":"2026-12-21T09:00:00+00:00"}
+{"EmployeeId":1003,"FirstName":"Arjun","LastName":"Patel","Department":"Engineering","Salary":91000.00,"UpdatedAt":"2026-12-21T09:00:00+00:00"}
+{"EmployeeId":1004,"FirstName":"Diya","LastName":"Kapoor","Department":"People","Salary":68000.00,"UpdatedAt":"2026-12-21T09:00:00+00:00"}
+{"EmployeeId":1005,"FirstName":"Kabir","LastName":"Das","Department":"Marketing","Salary":75500.00,"UpdatedAt":"2026-12-21T09:00:00+00:00"}
