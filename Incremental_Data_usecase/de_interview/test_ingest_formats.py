@@ -5,9 +5,18 @@ from datetime import datetime
 from decimal import Decimal
 from io import StringIO
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from ingest import DELETE_SQL, EMPLOYEE_EXISTS_SQL, MERGE_SQL, load_employees, read_employees
+from ingest import (
+    DELETE_SQL,
+    EMPLOYEE_EXISTS_SQL,
+    MERGE_SQL,
+    coerce_extra_value,
+    infer_postgres_type,
+    load_employees,
+    read_employees,
+)
 
 
 class IngestFormatTests(unittest.TestCase):
@@ -53,6 +62,163 @@ class IngestFormatTests(unittest.TestCase):
         self.assertEqual(employees[0].salary, Decimal("96000.00"))
         self.assertIsNone(employees[0].first_name)
 
+    def test_csv_preserves_new_columns_as_normalized_extra_fields(self) -> None:
+        contents = (
+            "EmployeeId,Salary,IsActive,Location Name\n"
+            "42,96000.00,A,Bangalore\n"
+        )
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            csv_path = Path(temporary_directory) / "finance_salary_updates.csv"
+            csv_path.write_text(contents, encoding="utf-8")
+
+            employees = read_employees(csv_path)
+
+        self.assertEqual(employees[0].extra_fields, {"location_name": "Bangalore"})
+
+    def test_blank_json_extra_value_is_not_treated_as_an_update(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            jsonl_path = Path(temporary_directory) / "employees.jsonl"
+            jsonl_path.write_text(
+                '{"EmployeeId":42,"Salary":96000.00,"IsActive":"A",'
+                '"FirstName":null,"Location":null,"Office":""}\n',
+                encoding="utf-8",
+            )
+
+            employees = read_employees(jsonl_path)
+
+        self.assertEqual(employees[0].extra_fields, {})
+        self.assertIsNone(employees[0].first_name)
+
+    def test_new_column_type_inference_uses_safe_fallbacks(self) -> None:
+        self.assertEqual(infer_postgres_type(["9001", "9002"]), "BIGINT")
+        self.assertEqual(infer_postgres_type(["00123", "00456"]), "TEXT")
+        self.assertEqual(infer_postgres_type(["9001.0", "9002.0"]), "BIGINT")
+        self.assertEqual(infer_postgres_type(["88000.50", "92000.00"]), "NUMERIC")
+        self.assertEqual(infer_postgres_type(["Bangalore", "Chennai"]), "TEXT")
+        self.assertEqual(infer_postgres_type(["true", "false"]), "BOOLEAN")
+        self.assertEqual(infer_postgres_type(["2026-12-27"]), "DATE")
+        self.assertEqual(
+            infer_postgres_type(["2026-12-27T09:00:00+00:00"]),
+            "TIMESTAMPTZ",
+        )
+        self.assertEqual(coerce_extra_value("9001.0", "bigint", "int8", "office_code"), 9001)
+
+    def test_new_csv_column_is_added_and_inserted(self) -> None:
+        contents = (
+            "EmployeeId,FirstName,LastName,Department,Salary,UpdatedAt,IsActive,Location\n"
+            "9001,Asha,Patel,Engineering,88000.00,2026-12-27T09:00:00+00:00,A,Bangalore\n"
+        )
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            csv_path = Path(temporary_directory) / "hr_employee_changes.csv"
+            csv_path.write_text(contents, encoding="utf-8")
+            connection = MagicMock()
+            cursor = connection.cursor.return_value.__enter__.return_value
+            cursor.rowcount = 1
+            cursor.fetchall.side_effect = [
+                [],
+                [(9001, "Asha", "Patel", "Engineering", Decimal("88000.00"),
+                  datetime.fromisoformat("2026-12-27T09:00:00+00:00"), "Bangalore")],
+            ]
+            cursor.description = [
+                SimpleNamespace(name="employee_id"),
+                SimpleNamespace(name="first_name"),
+                SimpleNamespace(name="last_name"),
+                SimpleNamespace(name="department"),
+                SimpleNamespace(name="salary"),
+                SimpleNamespace(name="updated_at"),
+                SimpleNamespace(name="location"),
+            ]
+            output = StringIO()
+
+            with patch("ingest.create_schema_and_table"), redirect_stdout(output):
+                load_employees(csv_path, connection)
+
+        calls = cursor.execute.call_args_list
+        ddl_call = next(
+            call for call in calls
+            if hasattr(call.args[0], "as_string")
+            and "ALTER TABLE" in call.args[0].as_string(None)
+        )
+        insert_call = next(
+            call for call in calls
+            if hasattr(call.args[0], "as_string")
+            and "ON CONFLICT (employee_id)" in call.args[0].as_string(None)
+        )
+        self.assertEqual(
+            ddl_call.args[0].as_string(None),
+            'ALTER TABLE "de_interview"."employees" ADD COLUMN IF NOT EXISTS "location" TEXT',
+        )
+        self.assertEqual(
+            insert_call.args[1],
+            (
+                9001,
+                "Asha",
+                "Patel",
+                "Engineering",
+                Decimal("88000.00"),
+                datetime.fromisoformat("2026-12-27T09:00:00+00:00"),
+                "Bangalore",
+            ),
+        )
+        self.assertIn("Bangalore", output.getvalue())
+
+    def test_partial_update_can_write_a_new_extra_column(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            jsonl_path = Path(temporary_directory) / "finance_updates.jsonl"
+            jsonl_path.write_text(
+                '{"EmployeeId":42,"IsActive":"A","WorkLocation":"Chennai"}\n',
+                encoding="utf-8",
+            )
+            connection = MagicMock()
+            cursor = connection.cursor.return_value.__enter__.return_value
+            cursor.rowcount = 1
+            cursor.fetchall.side_effect = [[], []]
+            cursor.description = None
+
+            with patch("ingest.create_schema_and_table"), redirect_stdout(StringIO()):
+                load_employees(jsonl_path, connection)
+
+        update_call = next(
+            call for call in cursor.execute.call_args_list
+            if hasattr(call.args[0], "as_string")
+            and call.args[0].as_string(None).startswith("UPDATE")
+        )
+        self.assertEqual(
+            update_call.args[0].as_string(None),
+            'UPDATE "de_interview"."employees" AS target SET ("work_location") = (%s) '
+            'WHERE target.employee_id = %s AND (target."work_location") IS DISTINCT FROM (%s)',
+        )
+        self.assertEqual(update_call.args[1], ("Chennai", 42, "Chennai"))
+
+    def test_omitting_an_existing_extra_column_does_not_drop_or_update_it(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            csv_path = Path(temporary_directory) / "hr_employee_changes.csv"
+            csv_path.write_text(
+                "EmployeeId,FirstName,LastName,Department,Salary,UpdatedAt,IsActive\n"
+                "42,Ada,Lovelace,Engineering,95000.00,2026-12-21T09:00:00+00:00,A\n",
+                encoding="utf-8",
+            )
+            connection = MagicMock()
+            cursor = connection.cursor.return_value.__enter__.return_value
+            cursor.rowcount = 1
+            cursor.fetchall.side_effect = [
+                [("location", "text", "text")],
+                [],
+            ]
+            cursor.description = None
+
+            with patch("ingest.create_schema_and_table"), redirect_stdout(StringIO()):
+                load_employees(csv_path, connection)
+
+        statements = [
+            call.args[0].as_string(None) if hasattr(call.args[0], "as_string") else call.args[0]
+            for call in cursor.execute.call_args_list
+        ]
+        self.assertFalse(any(statement.startswith("ALTER TABLE") for statement in statements))
+        self.assertFalse(any(statement.startswith("DROP COLUMN") for statement in statements))
+        merge_statement = next(statement for statement in statements if statement == MERGE_SQL)
+        self.assertNotIn("location", merge_statement)
+
     def test_supplied_sample_feeds_are_valid(self) -> None:
         sample_directory = Path(__file__).resolve().parents[2] / "staged_files"
         for sample_path in sample_directory.iterdir():
@@ -88,10 +254,15 @@ class IngestFormatTests(unittest.TestCase):
         self.assertIn("Deleted: 1", output.getvalue())
         self.assertIn("Unchanged: 0", output.getvalue())
         calls = cursor.execute.call_args_list
-        self.assertEqual(calls[0].args, (DELETE_SQL, (42,)))
-        self.assertEqual(calls[1].args[0], MERGE_SQL)
+        delete_call = next(call for call in calls if call.args[0] == DELETE_SQL)
+        merge_call = next(call for call in calls if call.args[0] == MERGE_SQL)
+        partial_update_call = next(
+            call for call in calls
+            if isinstance(call.args[0], str) and call.args[0].startswith("UPDATE")
+        )
+        self.assertEqual(delete_call.args, (DELETE_SQL, (42,)))
         self.assertEqual(
-            calls[1].args[1],
+            merge_call.args[1],
             (
                 43,
                 "Ada",
@@ -102,7 +273,7 @@ class IngestFormatTests(unittest.TestCase):
             ),
         )
         self.assertEqual(
-            calls[2].args,
+            partial_update_call.args,
             (
                 "UPDATE de_interview.employees SET (salary) = (%s) "
                 "WHERE employee_id = %s AND (salary) IS DISTINCT FROM (%s)",
@@ -160,7 +331,10 @@ class IngestFormatTests(unittest.TestCase):
         self.assertIn("Inserted or updated: 1", output.getvalue())
         self.assertIn("Skipped (unknown employee): 1", output.getvalue())
         self.assertIn("Unchanged: 0", output.getvalue())
-        self.assertEqual(cursor.execute.call_args_list[1].args, (EMPLOYEE_EXISTS_SQL, (99,)))
+        self.assertIn(
+            (EMPLOYEE_EXISTS_SQL, (99,)),
+            [call.args for call in cursor.execute.call_args_list],
+        )
 
     def test_csv_rejects_missing_required_columns(self) -> None:
         contents = "EmployeeId,FirstName\n42,Ada\n"

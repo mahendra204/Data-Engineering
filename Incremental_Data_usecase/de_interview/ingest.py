@@ -1,15 +1,18 @@
 import argparse
 import csv
 import json
+import re
 import sys
-from dataclasses import dataclass
-from datetime import datetime
+from dataclasses import dataclass, field
+from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 import psycopg
+from psycopg import sql
+from psycopg.types.json import Jsonb
 
-from db import TABLE_NAME, create_schema_and_table, get_connection
+from db import SCHEMA_NAME, TABLE_NAME, create_schema_and_table, get_connection
 
 
 @dataclass(frozen=True)
@@ -21,6 +24,7 @@ class EmployeeRecord:
     department: str | None = None
     salary: Decimal | None = None
     updated_at: datetime | None = None
+    extra_fields: dict[str, object] = field(default_factory=dict)
 
 
 MERGE_SQL = f"""
@@ -59,7 +63,7 @@ EMPLOYEE_FIELDS = (
 EMPLOYEE_EXISTS_SQL = f"SELECT EXISTS (SELECT 1 FROM {TABLE_NAME} WHERE employee_id = %s)"
 
 SELECT_SQL = f"""
-SELECT employee_id, first_name, last_name, department, salary, updated_at
+SELECT *
 FROM {TABLE_NAME}
 ORDER BY employee_id
 """
@@ -79,6 +83,175 @@ CSV_HEADERS = {
     "is_active": "IsActive",
 }
 REQUIRED_FIELDS = {"EmployeeId", "IsActive"}
+EMPLOYEE_COLUMN_NAMES = {column for _, column in EMPLOYEE_FIELDS} | {"employee_id"}
+TABLE_IDENTIFIER = sql.Identifier(SCHEMA_NAME, "employees")
+
+INFERRED_COLUMN_METADATA = {
+    "BIGINT": ("bigint", "int8"),
+    "NUMERIC": ("numeric", "numeric"),
+    "BOOLEAN": ("boolean", "bool"),
+    "DATE": ("date", "date"),
+    "TIMESTAMP": ("timestamp without time zone", "timestamp"),
+    "TIMESTAMPTZ": ("timestamp with time zone", "timestamptz"),
+    "JSONB": ("jsonb", "jsonb"),
+    "TEXT": ("text", "text"),
+}
+
+
+def normalize_header(name: str) -> str:
+    separated = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", name.strip())
+    return re.sub(r"[^A-Za-z0-9]+", "_", separated).strip("_").casefold()
+
+
+def normalize_extra_column_name(name: str) -> str:
+    column = normalize_header(name)
+    if not column:
+        raise ValueError(f"Column name cannot be normalized: {name!r}")
+    if column in EMPLOYEE_COLUMN_NAMES:
+        raise ValueError(f"Extra field {name!r} conflicts with an employee column.")
+    if len(column) > 63:
+        raise ValueError(f"Column name is longer than PostgreSQL's 63-character limit: {name!r}")
+    return column
+
+
+def infer_postgres_type(values: list[object]) -> str:
+    values = [
+        value for value in values
+        if value is not None and not (isinstance(value, str) and not value.strip())
+    ]
+    if not values:
+        return "TEXT"
+
+    if all(isinstance(value, bool) or (
+        isinstance(value, str) and value.strip().casefold() in {"true", "false"}
+    ) for value in values):
+        return "BOOLEAN"
+
+    if all(
+        _is_finite_numeric(value) or _is_numeric_string(value)
+        for value in values
+    ):
+        decimals = [Decimal(str(value)) for value in values]
+        if all(value == value.to_integral_value() for value in decimals):
+            integers = [int(value) for value in decimals]
+            if all(-(2**63) <= value < 2**63 for value in integers):
+                return "BIGINT"
+        return "NUMERIC"
+
+    if all(isinstance(value, (dict, list)) for value in values):
+        return "JSONB"
+
+    if all(_is_date_string(value) for value in values):
+        return "DATE"
+
+    datetimes = [_parse_datetime_value(value) for value in values]
+    if all(value is not None for value in datetimes):
+        aware = [value.tzinfo is not None and value.utcoffset() is not None for value in datetimes]
+        if all(aware):
+            return "TIMESTAMPTZ"
+        if not any(aware):
+            return "TIMESTAMP"
+
+    return "TEXT"
+
+
+def _is_finite_numeric(value: object) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float, Decimal)):
+        return False
+    return Decimal(str(value)).is_finite()
+
+
+def _is_numeric_string(value: object) -> bool:
+    if not isinstance(value, str):
+        return False
+    text = value.strip()
+    try:
+        parsed = Decimal(text)
+    except InvalidOperation:
+        return False
+    if not parsed.is_finite():
+        return False
+    integer_part = re.split(r"[.eE]", text.lstrip("+-"), maxsplit=1)[0]
+    return not (len(integer_part) > 1 and integer_part.startswith("0"))
+
+
+def _is_date_string(value: object) -> bool:
+    if isinstance(value, date) and not isinstance(value, datetime):
+        return True
+    if not isinstance(value, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value.strip()):
+        return False
+    try:
+        date.fromisoformat(value.strip())
+    except ValueError:
+        return False
+    return True
+
+
+def _parse_datetime_value(value: object) -> datetime | None:
+    if isinstance(value, datetime):
+        return value
+    if not isinstance(value, str) or _is_date_string(value):
+        return None
+    try:
+        return datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def _stringify_extra_value(value: object) -> str:
+    if isinstance(value, (dict, list)):
+        return json.dumps(value, separators=(",", ":"), ensure_ascii=False)
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return str(value).strip() if isinstance(value, str) else str(value)
+
+
+def coerce_extra_value(value: object, data_type: str, udt_name: str, column: str) -> object:
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+
+    type_name = data_type.casefold()
+    try:
+        if udt_name == "jsonb":
+            return Jsonb(value)
+        if type_name in {"text", "character varying", "character", "name"}:
+            return _stringify_extra_value(value)
+        if type_name in {"smallint", "integer", "bigint"}:
+            parsed_integer = Decimal(str(value))
+            if not parsed_integer.is_finite() or parsed_integer != parsed_integer.to_integral_value():
+                raise ValueError("expected an integer")
+            return int(parsed_integer)
+        if type_name in {"numeric", "decimal", "real", "double precision"}:
+            parsed_number = Decimal(str(value))
+            if not parsed_number.is_finite():
+                raise ValueError("number must be finite")
+            return parsed_number
+        if type_name == "boolean":
+            if isinstance(value, bool):
+                return value
+            text = str(value).strip().casefold()
+            if text not in {"true", "false"}:
+                raise ValueError("expected true or false")
+            return text == "true"
+        if type_name == "date":
+            if isinstance(value, datetime):
+                return value.date()
+            return date.fromisoformat(str(value).strip())
+        if type_name in {"timestamp with time zone", "timestamp without time zone"}:
+            parsed_datetime = _parse_datetime_value(value)
+            if parsed_datetime is None:
+                raise ValueError("expected an ISO date/time")
+            has_timezone = parsed_datetime.tzinfo is not None and parsed_datetime.utcoffset() is not None
+            if type_name == "timestamp with time zone" and not has_timezone:
+                raise ValueError("expected a time-zone offset")
+            if type_name == "timestamp without time zone" and has_timezone:
+                raise ValueError("time-zone offsets are not accepted by this column")
+            return parsed_datetime
+        return value
+    except (InvalidOperation, OverflowError, TypeError, ValueError) as exc:
+        raise ValueError(
+            f"Value {value!r} is incompatible with PostgreSQL column {column!r} ({data_type})."
+        ) from exc
 
 
 def parse_employee(
@@ -86,9 +259,28 @@ def parse_employee(
     line_number: int,
     source_format: str,
 ) -> EmployeeRecord:
+    employee_fields: dict[str, object] = {}
+    extra_fields: dict[str, object] = {}
+
+    for field_name, value in record.items():
+        normalized_header = normalize_header(field_name)
+        employee_field = CSV_HEADERS.get(normalized_header)
+        if employee_field is not None:
+            if employee_field in employee_fields:
+                raise ValueError(f"Multiple input fields map to {employee_field}.")
+            employee_fields[employee_field] = value
+            continue
+
+        column_name = normalize_extra_column_name(field_name)
+        if column_name in extra_fields:
+            raise ValueError(f"Multiple input fields map to {column_name}.")
+        if value is None or (isinstance(value, str) and not value.strip()):
+            continue
+        extra_fields[column_name] = value.strip() if isinstance(value, str) else value
+
     try:
-        employee_id = int(record["EmployeeId"])
-        is_active = str(record["IsActive"]).strip().upper()
+        employee_id = int(employee_fields["EmployeeId"])
+        is_active = str(employee_fields["IsActive"]).strip().upper()
         if is_active not in {"A", "D"}:
             raise ValueError("IsActive must be A (active) or D (delete).")
         if is_active == "D":
@@ -96,13 +288,15 @@ def parse_employee(
                 raise ValueError("Employee ID must be positive.")
             return EmployeeRecord(employee_id=employee_id, is_active=is_active)
 
-        first_name = _parse_text_field(record, "FirstName")
-        last_name = _parse_text_field(record, "LastName")
-        department = _parse_text_field(record, "Department")
-        salary = Decimal(str(record["Salary"])) if "Salary" in record else None
+        first_name = _parse_text_field(employee_fields, "FirstName")
+        last_name = _parse_text_field(employee_fields, "LastName")
+        department = _parse_text_field(employee_fields, "Department")
+        salary_value = employee_fields.get("Salary")
+        salary = Decimal(str(salary_value)) if _is_supplied(salary_value) else None
+        updated_at_value = employee_fields.get("UpdatedAt")
         updated_at = (
-            datetime.fromisoformat(str(record["UpdatedAt"]).replace("Z", "+00:00"))
-            if "UpdatedAt" in record
+            datetime.fromisoformat(str(updated_at_value).replace("Z", "+00:00"))
+            if _is_supplied(updated_at_value)
             else None
         )
     except (KeyError, TypeError, ValueError, InvalidOperation) as exc:
@@ -114,7 +308,7 @@ def parse_employee(
         raise ValueError(f"Salary must be a finite, non-negative number on {source_format} line {line_number}.")
     if updated_at is not None and (updated_at.tzinfo is None or updated_at.utcoffset() is None):
         raise ValueError(f"UpdatedAt must include a timezone offset on {source_format} line {line_number}.")
-    if all(value is None for value in (first_name, last_name, department, salary, updated_at)):
+    if all(value is None for value in (first_name, last_name, department, salary, updated_at)) and not extra_fields:
         raise ValueError(f"Active employee record has no fields to update on {source_format} line {line_number}.")
 
     return EmployeeRecord(
@@ -125,19 +319,20 @@ def parse_employee(
         department=department,
         salary=salary,
         updated_at=updated_at,
+        extra_fields=extra_fields,
     )
 
 
 def _parse_text_field(record: dict[str, object], field: str) -> str | None:
-    if field not in record:
+    value = record.get(field)
+    if not _is_supplied(value):
         return None
-    value = record[field]
-    if value is None:
-        raise ValueError(f"{field} cannot be null.")
     text = str(value).strip()
-    if not text:
-        raise ValueError(f"{field} cannot be empty.")
     return text
+
+
+def _is_supplied(value: object) -> bool:
+    return value is not None and not (isinstance(value, str) and not value.strip())
 
 
 def read_jsonl_employees(file_path: Path) -> list[EmployeeRecord]:
@@ -166,10 +361,10 @@ def read_csv_employees(file_path: Path) -> list[EmployeeRecord]:
 
         header_mapping: dict[str, str] = {}
         for header in reader.fieldnames:
-            normalized_header = header.strip().casefold().replace(" ", "_")
+            normalized_header = normalize_header(header)
             employee_field = CSV_HEADERS.get(normalized_header)
             if employee_field is None:
-                continue
+                employee_field = normalize_extra_column_name(header)
             if employee_field in header_mapping.values():
                 raise ValueError(f"CSV has multiple columns for {employee_field}.")
             header_mapping[header] = employee_field
@@ -213,16 +408,112 @@ def read_employees(file_path: Path) -> list[EmployeeRecord]:
     return employees
 
 
+def ensure_extra_columns(
+    cursor: psycopg.Cursor,
+    employees: list[EmployeeRecord],
+) -> dict[str, tuple[str, str]]:
+    cursor.execute(
+        """
+        SELECT column_name, data_type, udt_name
+        FROM information_schema.columns
+        WHERE table_schema = %s AND table_name = %s
+        """,
+        (SCHEMA_NAME, "employees"),
+    )
+    column_types = {
+        column_name: (data_type, udt_name)
+        for column_name, data_type, udt_name in cursor.fetchall()
+    }
+
+    values_by_column: dict[str, list[object]] = {}
+    for employee in employees:
+        for column, value in employee.extra_fields.items():
+            values_by_column.setdefault(column, []).append(value)
+
+    for column in sorted(values_by_column):
+        if column in column_types:
+            continue
+        postgres_type = infer_postgres_type(values_by_column[column])
+        cursor.execute(
+            sql.SQL("ALTER TABLE {} ADD COLUMN IF NOT EXISTS {} {}").format(
+                TABLE_IDENTIFIER,
+                sql.Identifier(column),
+                sql.SQL(postgres_type),
+            )
+        )
+        column_types[column] = INFERRED_COLUMN_METADATA[postgres_type]
+
+    return column_types
+
+
+def _execute_dynamic_upsert(
+    cursor: psycopg.Cursor,
+    employee_id: int,
+    fields: list[tuple[str, object]],
+) -> None:
+    columns = [column for column, _ in fields]
+    identifiers = ["employee_id", *columns]
+    assignments = sql.SQL(", ").join(
+        sql.SQL("{} = EXCLUDED.{}").format(sql.Identifier(column), sql.Identifier(column))
+        for column in columns
+    )
+    target_values = sql.SQL(", ").join(
+        sql.SQL("target.{}").format(sql.Identifier(column)) for column in columns
+    )
+    excluded_values = sql.SQL(", ").join(
+        sql.SQL("EXCLUDED.{}").format(sql.Identifier(column)) for column in columns
+    )
+    statement = sql.SQL(
+        "INSERT INTO {} AS target ({}) VALUES ({}) "
+        "ON CONFLICT (employee_id) DO UPDATE SET {} "
+        "WHERE ({}) IS DISTINCT FROM ({})"
+    ).format(
+        TABLE_IDENTIFIER,
+        sql.SQL(", ").join(sql.Identifier(column) for column in identifiers),
+        sql.SQL(", ").join(sql.Placeholder() for _ in identifiers),
+        assignments,
+        target_values,
+        excluded_values,
+    )
+    cursor.execute(statement, (employee_id, *(value for _, value in fields)))
+
+
+def _execute_dynamic_update(
+    cursor: psycopg.Cursor,
+    employee_id: int,
+    fields: list[tuple[str, object]],
+) -> None:
+    columns = [column for column, _ in fields]
+    identifiers = sql.SQL(", ").join(sql.Identifier(column) for column in columns)
+    placeholders = sql.SQL(", ").join(sql.Placeholder() for _ in columns)
+    target_values = sql.SQL(", ").join(
+        sql.SQL("target.{}").format(sql.Identifier(column)) for column in columns
+    )
+    statement = sql.SQL(
+        "UPDATE {} AS target SET ({}) = ({}) "
+        "WHERE target.employee_id = %s AND ({}) IS DISTINCT FROM ({})"
+    ).format(
+        TABLE_IDENTIFIER,
+        identifiers,
+        placeholders,
+        target_values,
+        placeholders,
+    )
+    values = tuple(value for _, value in fields)
+    cursor.execute(statement, values + (employee_id,) + values)
+
+
 def _apply_employees(
     employees: list[EmployeeRecord],
     connection: psycopg.Connection,
-) -> tuple[int, int, int, list[tuple[int, str, str, str, Decimal, datetime]]]:
+) -> tuple[int, int, int, list[str], list[tuple[object, ...]]]:
     inserted_or_updated = 0
     deleted = 0
     skipped_unknown = 0
 
     with connection.cursor() as cursor:
         create_schema_and_table(connection)
+        column_types = ensure_extra_columns(cursor, employees)
         for employee in employees:
             if employee.is_active == "D":
                 cursor.execute(DELETE_SQL, (employee.employee_id,))
@@ -233,7 +524,19 @@ def _apply_employees(
                     for attribute, column in EMPLOYEE_FIELDS
                     if getattr(employee, attribute) is not None
                 ]
-                if len(fields) == len(EMPLOYEE_FIELDS):
+                extra_fields = [
+                    (
+                        column,
+                        coerce_extra_value(value, *column_types[column], column),
+                    )
+                    for column, value in employee.extra_fields.items()
+                ]
+                fields.extend((column, column, value) for column, value in extra_fields)
+                complete_employee = len(
+                    [field for field in fields if field[1] in EMPLOYEE_COLUMN_NAMES]
+                ) == len(EMPLOYEE_FIELDS)
+
+                if complete_employee and not extra_fields:
                     cursor.execute(
                         MERGE_SQL,
                         (
@@ -246,17 +549,31 @@ def _apply_employees(
                         ),
                     )
                     inserted_or_updated += cursor.rowcount
-                else:
-                    columns = ", ".join(column for _, column, _ in fields)
-                    placeholders = ", ".join("%s" for _ in fields)
-                    distinct_columns = ", ".join(column for _, column, _ in fields)
-                    sql = (
-                        f"UPDATE {TABLE_NAME} SET ({columns}) = ({placeholders}) "
-                        f"WHERE employee_id = %s "
-                        f"AND ({distinct_columns}) IS DISTINCT FROM ({placeholders})"
+                elif complete_employee:
+                    _execute_dynamic_upsert(
+                        cursor,
+                        employee.employee_id,
+                        [(column, value) for _, column, value in fields],
                     )
-                    values = tuple(value for _, _, value in fields)
-                    cursor.execute(sql, values + (employee.employee_id,) + values)
+                    inserted_or_updated += cursor.rowcount
+                else:
+                    if extra_fields:
+                        _execute_dynamic_update(
+                            cursor,
+                            employee.employee_id,
+                            [(column, value) for _, column, value in fields],
+                        )
+                    else:
+                        columns = ", ".join(column for _, column, _ in fields)
+                        placeholders = ", ".join("%s" for _ in fields)
+                        distinct_columns = ", ".join(column for _, column, _ in fields)
+                        statement = (
+                            f"UPDATE {TABLE_NAME} SET ({columns}) = ({placeholders}) "
+                            f"WHERE employee_id = %s "
+                            f"AND ({distinct_columns}) IS DISTINCT FROM ({placeholders})"
+                        )
+                        values = tuple(value for _, _, value in fields)
+                        cursor.execute(statement, values + (employee.employee_id,) + values)
                     if cursor.rowcount:
                         inserted_or_updated += cursor.rowcount
                     else:
@@ -265,21 +582,26 @@ def _apply_employees(
                             skipped_unknown += 1
         cursor.execute(SELECT_SQL)
         results = cursor.fetchall()
+        description = cursor.description
+        column_names = [column.name for column in description] if description else []
 
-    return inserted_or_updated, deleted, skipped_unknown, results
+    return inserted_or_updated, deleted, skipped_unknown, column_names, results
 
 
 def load_employees(file_path: Path, connection: psycopg.Connection | None = None) -> None:
     employees = read_employees(file_path)
     if connection is None:
         with get_connection() as active_connection:
-            inserted_or_updated, deleted, skipped_unknown, results = _apply_employees(
+            inserted_or_updated, deleted, skipped_unknown, column_names, results = _apply_employees(
                 employees,
                 active_connection,
             )
     else:
         with connection.transaction():
-            inserted_or_updated, deleted, skipped_unknown, results = _apply_employees(employees, connection)
+            inserted_or_updated, deleted, skipped_unknown, column_names, results = _apply_employees(
+                employees,
+                connection,
+            )
 
     print(f"Input rows: {len(employees)}")
     print(f"Inserted or updated: {inserted_or_updated}")
@@ -287,12 +609,9 @@ def load_employees(file_path: Path, connection: psycopg.Connection | None = None
     print(f"Skipped (unknown employee): {skipped_unknown}")
     print(f"Unchanged: {len(employees) - inserted_or_updated - deleted - skipped_unknown}")
     print()
-    print("employee_id | first_name | last_name | department | salary | updated_at")
-    for employee_id, first_name, last_name, department, salary, updated_at in results:
-        print(
-            f"{employee_id} | {first_name} | {last_name} | {department} | "
-            f"{salary:.2f} | {updated_at.isoformat()}"
-        )
+    print(" | ".join(column_names))
+    for row in results:
+        print(" | ".join(value.isoformat() if isinstance(value, (date, datetime)) else str(value) for value in row))
 
 
 def main() -> int:

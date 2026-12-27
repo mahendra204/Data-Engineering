@@ -4,6 +4,8 @@ A small local PostgreSQL pipeline that watches an external folder for HR and Fin
 
 > This is a fictional employee-data example for the assignment's incremental-ingestion exercise. It does not replace the original vote-data model.
 
+For a beginner-focused walkthrough and hands-on exercises, see [PROJECT_LEARNING_GUIDE.txt](./PROJECT_LEARNING_GUIDE.txt).
+
 ![External-file ingestion workflow](./ingestion_workflow.png)
 
 ## How the workflow works
@@ -11,7 +13,7 @@ A small local PostgreSQL pipeline that watches an external folder for HR and Fin
 1. Start PostgreSQL and the watcher.
 2. The source team drops or updates a `.csv` or `.jsonl` file in the workspace-level `staged_files` folder.
 3. The watcher waits for the file to stop changing, copies it atomically into this project's `source_files` folder, and validates its records.
-4. If valid, the watcher applies that file in one PostgreSQL transaction. If invalid or the database is unavailable, the transaction fails and an error is logged.
+4. If valid, the watcher applies the file in one PostgreSQL transaction. Validation errors prevent the file from being applied; database errors roll back its changes and are logged.
 5. PostgreSQL contains the latest employee state. The watcher remains active for the next delivery.
 
 GitHub hosts the code and documentation; it does not run the watcher. Run the watcher on a machine that can access both PostgreSQL and the source team's drop folder.
@@ -51,7 +53,7 @@ try {
 }
 ```
 
-`PGUSER` is required. The other connection variables have defaults in `db.py`, but set them if your PostgreSQL configuration differs. The password stays in the current PowerShell process environment; do not put it in source code or feed files.
+`PGUSER` is required. The other connection variables have defaults in `db.py`, but set them if your PostgreSQL configuration differs. The database user must be allowed to create the schema/table and add columns. The password stays in the current PowerShell process environment; do not put it in source code or feed files.
 
 The watcher connects to PostgreSQL when it starts and stays running until you press `Ctrl+C`. To use another drop folder:
 
@@ -90,7 +92,20 @@ Behavior to expect:
 - Unchanged values are not rewritten. Each file succeeds or rolls back as a whole transaction.
 - Deliver an HR feed before its matching Finance feed, and wait for HR ingestion to finish. Finance updates need the employee row to exist first.
 
-`UpdatedAt`, when supplied, must include a timezone offset. Salaries must be finite and non-negative. Extra CSV columns are ignored.
+`UpdatedAt`, when supplied, must include a timezone offset. Salaries must be finite and non-negative.
+
+### Automatic columns for new fields
+
+The employee core fields remain fixed, but additional CSV headers and JSONL keys are schema-evolved automatically:
+
+- A new field with a nonblank value creates a nullable PostgreSQL column the first time it is loaded. For example, `Location Name` becomes `location_name`.
+- New column types are inferred from the file's values: integer-like values become `BIGINT` (`NUMERIC` if outside its range), decimals become `NUMERIC`, booleans become `BOOLEAN`, ISO dates/timestamps become date/time types, JSON objects or arrays become `JSONB`, and uncertain or mixed values become `TEXT`.
+- Digit strings with leading zeroes stay `TEXT` to avoid losing those zeroes.
+- Existing columns and values are preserved when a later file omits a field. Blank or null optional values also mean "not supplied"; they do not clear a stored value.
+- A column's type is selected when it is first created. Later data does not silently change that type; incompatible values fail that file's transaction. Type changes require an explicit migration.
+- New field names are normalized to lowercase snake_case. Duplicate names after normalization and collisions with core employee fields are rejected.
+
+CSV uses double quotes for quoted values. Single quotes are literal characters; use `Bangalore`, not `'Bangalore'`, if the stored text should not include quote characters.
 
 ## Delivery and replay notes
 
@@ -108,6 +123,15 @@ The target is database `meanlifestudies`, schema `de_interview`, table `employee
 SELECT employee_id, first_name, last_name, department, salary, updated_at
 FROM de_interview.employees
 ORDER BY employee_id;
+```
+
+List the core and automatically added columns:
+
+```sql
+SELECT column_name, data_type
+FROM information_schema.columns
+WHERE table_schema = 'de_interview' AND table_name = 'employees'
+ORDER BY ordinal_position;
 ```
 
 For a clean local demonstration only, you can empty the table before replaying feeds:

@@ -172,6 +172,12 @@ The table stores one current row per employee:
   salary       numeric, required, non-negative
   updated_at   timestamp with time zone, required
 
+Additional source fields are added as nullable columns when they first
+arrive with a nonblank value. For example, a source header named
+Location Name becomes a PostgreSQL column named location_name. The
+original employee fields remain the fixed core required for creating a
+new employee.
+
 The primary key on employee_id prevents two current-state rows for the
 same employee. PostgreSQL 15 or newer is required because the complete
 record insert/update operation uses PostgreSQL MERGE.
@@ -198,7 +204,8 @@ CSV files:
   * Header matching is case-insensitive.
   * Camel-case and snake-case names are accepted, for example
     EmployeeId / employee_id and FirstName / first_name.
-  * Extra columns are ignored.
+  * Other headers are normalized to lowercase snake_case database
+    columns and added automatically when they contain data.
 
 JSONL files:
 
@@ -220,11 +227,35 @@ allowed to change. For example, Finance may send a salary and timestamp:
 
   {"EmployeeId":9901,"Salary":93000.00,"UpdatedAt":"2026-12-27T10:00:00+00:00","IsActive":"A"}
 
+Additional columns can be sent in either CSV or JSONL without changing
+the Python model or SQL for each new field. For example, Location becomes
+location, and Location Name becomes location_name. The loader infers a
+new column's type from the nonblank values in the file:
+
+  integer-like values       BIGINT (NUMERIC when outside its range)
+  decimal values            NUMERIC
+  true / false              BOOLEAN
+  ISO date                  DATE
+  ISO timestamp             TIMESTAMP or TIMESTAMPTZ
+  JSON object or array      JSONB
+  uncertain or mixed values TEXT
+
+The inference is conservative for digit strings with leading zeroes:
+those are stored as TEXT to avoid losing the zeroes. A column's type is
+chosen when that database column is first created. Later feeds do not
+silently change an existing column's type; incompatible values fail the
+file transaction and need an explicit type migration.
+
 The timestamp must include a time-zone offset, such as +00:00 or Z.
 Salary values must be finite and non-negative. In CSV, blank cells are
 treated as fields not supplied, so they do not erase existing values.
-Invalid nonblank values are rejected; a row without all fields required
-for a new employee cannot create one.
+Blank or null values for any optional field are treated as not supplied.
+Invalid nonblank values are rejected; a row without all core fields
+required for a new employee cannot create one.
+
+CSV uses double quotes to delimit quoted values. Single quotes are
+ordinary data characters. For example, write Bangalore rather than
+'Bangalore' if the stored location should not include quote characters.
 
 Example delete record:
 
@@ -249,6 +280,8 @@ Partial active record:
 
   * Update only the fields present in that record.
   * Do not overwrite other employee fields with nulls.
+  * A new custom field in a partial record is added to the table and
+    updated for an existing employee.
   * If the employee ID does not exist, skip and count that record.
     A salary-only feed cannot create an employee with missing names or
     department.
@@ -257,6 +290,18 @@ Delete record:
 
   * Delete the matching employee ID.
   * Do not delete employees merely because they are absent from a file.
+
+Schema evolution:
+
+  * A new field with data adds a nullable database column automatically.
+  * If a later file omits a field, keep the database column and its
+    stored values. Omission is not a request to drop data.
+  * A blank or null field does not clear an existing value. This example
+    has no automatic clear-field operation; use a deliberate SQL update
+    or add an explicit clear marker if clearing is required.
+  * Column names are normalized to lowercase snake_case. For example,
+    Location Name becomes location_name. Collisions with existing core
+    columns or duplicate normalized names are rejected.
 
 For example, if the table contains employee 9901 with salary 88000, a
 Finance record with EmployeeId 9901 and Salary 93000 changes the salary
@@ -292,6 +337,10 @@ feeds together can replay historical changes. Keep only the feeds you
 intend to replay in the drop folder. For production, add durable
 file/run tracking and an archive or quarantine process.
 
+Automatic schema changes run in the same transaction as the file's row
+changes. If the file fails, its newly added columns and row changes
+roll back together.
+
 
 9. SET UP THE PROJECT
 ---------------------
@@ -301,7 +350,7 @@ Requirements:
   * Python 3.10 or newer (the project uses modern Python type syntax).
   * PostgreSQL 15 or newer.
   * A PostgreSQL database user with permission to create the schema and
-    table and to insert, update, and delete employee rows.
+    table, add columns, and insert, update, and delete employee rows.
 
 Open PowerShell in the de_interview directory. Install the project's
 dependencies:
@@ -558,6 +607,20 @@ Exercise F - Watcher versus manual loading
   watcher is running. Compare the output and database state. Both paths
   use the same loader.
 
+Exercise G - Add a custom field
+
+  Add a Location column with values to an HR or Finance feed. Save it
+  into staged_files and wait for ingestion. Query
+  information_schema.columns to find the new location column, then query
+  its employee values. The name should be normalized and its type
+  inferred from the values.
+
+Exercise H - Omit a field later
+
+  Send another update for the same employee without a Location field.
+  Confirm that the location column and existing value remain. Then send
+  a blank value and confirm it also leaves the stored value unchanged.
+
 
 18. LIMITATIONS AND PRODUCTION NEXT STEPS
 -----------------------------------------
@@ -570,6 +633,8 @@ This project is intentionally small and local. It does not provide:
   * A historical audit table of previous employee values.
   * Distributed coordination for multiple watcher instances.
   * Authentication or encryption for a production deployment.
+  * Automatic type changes for a dynamic column after its first type is
+    inferred. Such changes need an explicit schema migration.
 
 For a production pipeline, consider adding durable file IDs and run
 records, checksums stored in PostgreSQL, quarantine for invalid files,
