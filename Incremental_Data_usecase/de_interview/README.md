@@ -1,131 +1,135 @@
-# PostgreSQL employee ingestion (Part 1 example)
+# Incremental employee ingestion
 
-The supplied assignment's Part 1 is incremental ingestion: insert new records and update existing records when the same ID arrives with changed values. This example uses fictional employees to demonstrate that pattern in PostgreSQL. It does not replace the assignment's vote data model.
+A small local PostgreSQL pipeline that watches an external folder for HR and Finance CSV/JSONL feeds, stages stable files in this project, and applies each file as a transaction. It demonstrates incremental employee inserts, field-level updates, and explicit deletes.
 
-## Files and flow
+> This is a fictional employee-data example for the assignment's incremental-ingestion exercise. It does not replace the original vote-data model.
 
-- `..\..\staged_files\` — external delivery/drop folder, outside the project. The source team saves or copies new and updated feeds here; the watcher stages stable files into `source_files\` before ingestion.
-- `db.py` — reusable PostgreSQL connection and schema/table setup helpers. Connection settings come from environment variables.
-- `ingest.py` — validates/parses JSONL or CSV, creates the schema/table if needed, upserts complete active employee records, applies field-level updates from department feeds, and physically deletes employees marked inactive.
-- `watch_source_files.py` — watches the external `staged_files` folder, copies new or changed JSONL/CSV files into `source_files`, then ingests the staged copies.
-- `source_files\` — project-side staging copy of the latest delivered file by name; do not use this as the source team's drop location.
-- `requirements.txt` — PostgreSQL driver and file-watcher dependency.
+![External-file ingestion workflow](./ingestion_workflow.png)
 
-The primary key on `employee_id` prevents duplicate target records. Each input file runs in one transaction, so invalid data or a database error rolls back that file's load. `A` records update only the fields supplied and `D` records delete the employee ID from PostgreSQL. Unknown IDs in partial updates are skipped and counted; the rest of the file continues. Only a complete employee record can insert a new row.
+## How the workflow works
 
-**Important:** copying a file does not start the framework. Start `watch_source_files.py` in a terminal and leave it running; it checks PostgreSQL once, keeps that connection open while watching, and closes it when stopped with `Ctrl+C`. Each file is still committed in its own transaction. The watcher scans supported files already in `staged_files` at startup and then listens for new, moved, or overwritten files. `source_files` is the project staging destination, not the watched folder.
+1. Start PostgreSQL and the watcher.
+2. The source team drops or updates a `.csv` or `.jsonl` file in the workspace-level `staged_files` folder.
+3. The watcher waits for the file to stop changing, copies it atomically into this project's `source_files` folder, and validates its records.
+4. If valid, the watcher applies that file in one PostgreSQL transaction. If invalid or the database is unavailable, the transaction fails and an error is logged.
+5. PostgreSQL contains the latest employee state. The watcher remains active for the next delivery.
 
-## Run on Windows PowerShell
+GitHub hosts the code and documentation; it does not run the watcher. Run the watcher on a machine that can access both PostgreSQL and the source team's drop folder.
 
-From this folder:
+## Folders and files
+
+| Path | Purpose |
+| --- | --- |
+| `..\..\staged_files\` | Workspace-level local drop folder watched by default. Put incoming feeds here. |
+| `source_files\` | Project-side staging copy of the latest file with each name. The watcher writes here; it is not the source team's drop folder. |
+| `watch_source_files.py` | Watches the drop folder, stages stable files, and calls the loader. |
+| `ingest.py` | Parses and validates CSV/JSONL records and applies incremental changes. |
+| `db.py` | Reads PostgreSQL connection settings and creates the schema/table when needed. |
+| `requirements.txt` | Python dependencies for PostgreSQL and filesystem watching. |
+
+The default drop-folder path is calculated from the project location. To watch a different folder, pass `--input-directory`; `--source-directory` can also override the staging destination.
+
+## Run locally (Windows PowerShell)
+
+Use PostgreSQL 15 or newer. From this project's directory:
 
 ```powershell
 python -m pip install -r requirements.txt
+
 $env:PGHOST = "127.0.0.1"
 $env:PGPORT = "5433"
 $env:PGDATABASE = "meanlifestudies"
-$env:PGUSER = "postgres"
+$env:PGUSER = "postgres"  # Replace with your PostgreSQL user if different
 $securePassword = Read-Host "PostgreSQL password" -AsSecureString
 $env:PGPASSWORD = [System.Net.NetworkCredential]::new("", $securePassword).Password
-try { python .\ingest.py .\source_files\hr_employee_changes.csv } finally {
+
+try {
+    python .\watch_source_files.py
+} finally {
     Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue
     $securePassword.Dispose()
 }
 ```
 
-There are two department feed formats in `..\..\staged_files\`: HR sends CSV employee changes, while Finance sends JSONL salary updates.
+`PGUSER` is required. The other connection variables have defaults in `db.py`, but set them if your PostgreSQL configuration differs. The password stays in the current PowerShell process environment; do not put it in source code or feed files.
+
+The watcher connects to PostgreSQL when it starts and stays running until you press `Ctrl+C`. To use another drop folder:
+
+```powershell
+python .\watch_source_files.py --input-directory "D:\source_drop"
+```
+
+To load one file without starting the watcher:
 
 ```powershell
 python .\ingest.py ..\..\staged_files\hr_employee_changes.csv
-python .\ingest.py ..\..\staged_files\finance_salary_updates.jsonl
 ```
 
-Supported settings are `PGHOST`, `PGPORT`, `PGDATABASE`, `PGUSER`, and `PGPASSWORD`. The database/table is `meanlifestudies.de_interview.employees`. Passwords belong in environment variables, not source files.
+## Feed format and update behavior
 
-## Input and expected output
+Every record requires `EmployeeId` and `IsActive` (`A` for active, `D` for delete). IDs must be positive. CSV headers accept case-insensitive camel-case or snake-case forms, such as `EmployeeId`/`employee_id`.
 
-Every record requires `EmployeeId` and `IsActive` (`A` or `D`). CSV headers accept case-insensitive camel-case or snake-case (for example, `EmployeeId`/`employee_id`, `IsActive`/`is_active`).
+**HR CSV:** a new employee needs a complete active record:
 
-- **HR (`hr_employee_changes.csv`)**: new employees use `A` and must include all fields: `FirstName`, `LastName`, `Department`, `Salary`, and `UpdatedAt`. To remove an employee, send `EmployeeId` with `IsActive: "D"`; other fields are optional.
-- **Finance (`finance_salary_updates.jsonl`)**: send `EmployeeId`, `Salary`, and `IsActive: "A"`. `UpdatedAt` may also be sent when the employee's last-change timestamp should advance.
-
-Partial `A` rows update only the supplied fields, so one department does not overwrite another department's data. If a partial update refers to an unknown employee, that row is skipped, counted as `Skipped (unknown employee)`, and processing continues with the remaining rows. `D` deletes are idempotent. IDs must be positive, salaries non-negative, and any supplied `UpdatedAt` must include a timezone offset. Extra columns are ignored. The table stores the latest employee state; it does not store the inbound `IsActive` marker.
-
-For `hr_employee_changes.csv` on an empty table:
-
-```text
-Input rows: 3
-Inserted or updated: 2
-Deleted: 0
-Unchanged: 1
-
-employee_id | first_name | last_name | department | salary | updated_at
-2001 | Maya | Iyer | Engineering | 82000.00 | 2026-12-22T09:00:00+00:00
-2002 | Rahul | Menon | Finance | 74000.00 | 2026-12-22T09:00:00+00:00
+```csv
+EmployeeId,FirstName,LastName,Department,Salary,UpdatedAt,IsActive
+9901,Ada,Patel,Engineering,88000.00,2026-12-27T09:00:00+00:00,A
 ```
 
-The `D` record for employee 2003 is harmless if that ID is not yet in the table. To see it delete a row, first ensure employee 2003 exists in PostgreSQL. An immediate rerun then reports no changes for existing active rows. Employees absent from a file are not deleted; deletion happens only for an explicit `D` record.
+**Finance JSONL:** each line is a separate JSON object. A salary-only update changes only the supplied field:
 
-## Automatic folder ingestion
-
-1. Install the dependencies with `python -m pip install -r requirements.txt`.
-2. Set `PGHOST` to `127.0.0.1`, `PGPORT` to `5433`, `PGDATABASE` to `meanlifestudies`, and `PGUSER` to `postgres` in PowerShell. Enter the password securely into the process environment; do not put it in a JSON file or source code.
-3. Start the watcher from this folder:
-
-   ```powershell
-   $securePassword = Read-Host "PostgreSQL password" -AsSecureString
-   $env:PGPASSWORD = [System.Net.NetworkCredential]::new("", $securePassword).Password
-   try { python .\watch_source_files.py } finally {
-       Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue
-       $securePassword.Dispose()
-   }
-   ```
-
-4. Have the source team save or copy `.jsonl` or `.csv` files directly into `..\..\staged_files\`. The watcher waits until a file stops changing, atomically stages it under the same name in `source_files`, and ingests that staged copy. New files, files moved into the folder, and changed/overwritten files are handled. Other file extensions and subfolders are ignored.
-
-   To simulate a delivery with the sample feeds, copy them into the external drop folder:
-
-   ```powershell
-   Copy-Item .\source_files\hr_employee_changes_2.csv ..\..\staged_files\
-   Copy-Item .\source_files\finance_salary_updates.jsonl ..\..\staged_files\
-   ```
-5. Keep the watcher running while uploading. Stop it with `Ctrl+C`.
-
-The watcher processes supported files already in `staged_files` when it starts. It keeps hashes of external file contents in memory to ignore duplicate filesystem events; after a restart, external files are scanned and safely replayed through the idempotent upsert/delete logic. Each staged copy is written atomically so the loader never reads a partial copy. If a load fails, the error is logged and the file is retried when it is saved again. Updating the same active employee ID changes that row; new active IDs are inserted, unchanged records are skipped, and only explicit `D` records delete rows. Employees omitted from a file are not deleted.
-
-By default, the watcher monitors the workspace-level `staged_files` folder and stages into this project's `source_files`. Override either path when starting it:
-
-```powershell
-python .\watch_source_files.py --input-directory "C:\path\to\external_drop" --source-directory .\source_files
+```jsonl
+{"EmployeeId":9901,"Salary":93000.00,"UpdatedAt":"2026-12-27T10:00:00+00:00","IsActive":"A"}
 ```
 
-Run the input-format and watcher tests with `python -m unittest test_ingest_formats.py test_watch_source_files.py`.
+Behavior to expect:
 
-## Sample feed sequence
+- A complete active record inserts a new employee or updates changed values for an existing ID.
+- A partial active record updates only the fields it supplies. A partial update for an unknown ID is skipped and counted; it does not create an incomplete employee.
+- A `D` record deletes that ID. Employees omitted from a feed are not deleted.
+- Unchanged values are not rewritten. Each file succeeds or rolls back as a whole transaction.
+- Deliver an HR feed before its matching Finance feed, and wait for HR ingestion to finish. Finance updates need the employee row to exist first.
 
-The HR CSV and Finance JSONL are the first set, using IDs 2001–2003. HR adds/updates employees 2001 and 2002 and sends a delete marker for 2003. Finance raises employee 2001's salary and sends an unchanged salary for employee 2002.
+`UpdatedAt`, when supplied, must include a timezone offset. Salaries must be finite and non-negative. Extra CSV columns are ignored.
 
-The second set has the `_2` suffix and uses different employees. After loading the first set, load `hr_employee_changes_2.csv`: it adds employees 3001 and 3002 and deletes employee 2001. Then load `finance_salary_updates_2.jsonl`: it updates the salaries of employees 3001 and 3002.
+## Delivery and replay notes
 
-After any run, inspect only the demonstration rows in PostgreSQL:
+- The watcher handles supported files already present at startup, as well as new, moved, or overwritten files. It watches only the top level of the drop folder; subfolders and other extensions are ignored.
+- The source file remains in `staged_files`; its latest staged copy is written to `source_files` using an atomic replace, so the loader does not read a partial copy.
+- Duplicate filesystem notifications are ignored by content hash while the watcher is running. Hashes are kept in memory, not in a durable ingestion ledger. On restart, supported files in `staged_files` are scanned and may be ingested again.
+- Keep only feeds you intend to replay in the drop folder. The watcher does not automatically archive or remove delivered files. For long-term production use, add durable file/run tracking, archiving, and a quarantine process.
+- If a file or database error is logged, correct the problem and save the file again to trigger another attempt.
+
+## Verify the result
+
+The target is database `meanlifestudies`, schema `de_interview`, table `employees`:
 
 ```sql
-SELECT employee_id, first_name, department, salary, updated_at
+SELECT employee_id, first_name, last_name, department, salary, updated_at
 FROM de_interview.employees
-WHERE employee_id BETWEEN 2001 AND 2003 OR employee_id BETWEEN 3001 AND 3002
 ORDER BY employee_id;
 ```
 
-After the first set, employee 2001 has salary `97000.00`; employee 2003 is deleted if it existed before the HR feed. After the `_2` set, employee 2001 is deleted, while employees 3001 and 3002 have salaries `110000.00` and `95000.00`.
+For a clean local demonstration only, you can empty the table before replaying feeds:
 
-## Follow-up questions
+```sql
+TRUNCATE TABLE de_interview.employees;
+```
 
-1. **Production data quality:** Validate file shape and row types, enforce primary-key and domain constraints, quarantine invalid rows instead of losing an entire batch, record source/run metadata, and reconcile received, inserted, updated, unchanged, and rejected counts. Monitor volume and late-arriving files.
-2. **Scaling to 10 TB plus 5 GB/day:** Use an analytical warehouse or lakehouse table format on object storage, partition by a useful low-cardinality date, track processed files, and maintain incremental aggregates. At that scale, account for changed partition keys and avoid scanning all historical data for every daily upsert.
+**Warning:** `TRUNCATE` permanently removes every row in this table. Run it only when you intend to reset the demonstration data, and do so before starting or restarting the watcher.
 
-## Assumptions
+Run the focused tests from this directory:
 
-- `EmployeeId` is stable and uniquely identifies an employee.
-- HR provides complete rows for new employees and sends `D` markers for departures. Finance sends salary-only field-level updates; updates for unknown IDs are skipped rather than creating incomplete rows or blocking other records.
-- When supplied, `UpdatedAt` must include a timezone. The sample values are UTC.
-- The employee records are fictional and demonstrate ingestion behavior; the original assignment's source records are votes.
+```powershell
+python -m unittest test_ingest_formats.py test_watch_source_files.py
+```
+
+## Troubleshooting
+
+| Message or symptom | What to check |
+| --- | --- |
+| `Set PGUSER before connecting to PostgreSQL` | Set `$env:PGUSER` in the same PowerShell window before starting the watcher. |
+| Cannot connect to PostgreSQL | Confirm PostgreSQL is running and `PGHOST`, `PGPORT`, `PGDATABASE`, `PGUSER`, and password are correct. |
+| No file is processed | Confirm the watcher is still running, the file is directly in `staged_files`, and its extension is `.csv` or `.jsonl`. |
+| File did not become stable | Ensure the source team has finished writing the file, then save or copy it again. |
+| Invalid record / transaction fails | Read the logged validation or database error, correct the feed, and save it again. |
