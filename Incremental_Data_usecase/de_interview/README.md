@@ -4,14 +4,16 @@ The supplied assignment's Part 1 is incremental ingestion: insert new records an
 
 ## Files and flow
 
-- `..\..\de_interview_sample_inputs\` — sample JSONL and CSV files stored in the workspace root, outside the `mahendra` project, so they can be moved into the watcher folder one at a time.
+- `..\..\staged_files\` — external delivery/drop folder, outside the project. The source team saves or copies new and updated feeds here; the watcher stages stable files into `source_files\` before ingestion.
 - `db.py` — reusable PostgreSQL connection and schema/table setup helpers. Connection settings come from environment variables.
-- `ingest.py` — validates/parses JSONL or CSV, creates the schema/table if needed, and uses PostgreSQL `MERGE` to load `de_interview.employees`.
-- `watch_source_files.py` — watches `source_files` and runs the same `MERGE` when a JSONL or CSV file is added or changed.
-- `source_files\` — incoming folder for JSONL and CSV files.
+- `ingest.py` — validates/parses JSONL or CSV, creates the schema/table if needed, upserts complete active employee records, applies field-level updates from department feeds, and physically deletes employees marked inactive.
+- `watch_source_files.py` — watches the external `staged_files` folder, copies new or changed JSONL/CSV files into `source_files`, then ingests the staged copies.
+- `source_files\` — project-side staging copy of the latest delivered file by name; do not use this as the source team's drop location.
 - `requirements.txt` — PostgreSQL driver and file-watcher dependency.
 
-The primary key on `employee_id` prevents duplicate target records. `MERGE` inserts new employees and updates existing rows only if a field changed. Each input file runs in one transaction, so invalid data or a database error rolls back that file's load. The script prints input/changed/unchanged counts and the resulting table.
+The primary key on `employee_id` prevents duplicate target records. Each input file runs in one transaction, so invalid data or a database error rolls back that file's load. `A` records update only the fields supplied and `D` records delete the employee ID from PostgreSQL. Unknown IDs in partial updates are skipped and counted; the rest of the file continues. Only a complete employee record can insert a new row.
+
+**Important:** copying a file does not start the framework. Start `watch_source_files.py` in a terminal and leave it running; it checks PostgreSQL once, keeps that connection open while watching, and closes it when stopped with `Ctrl+C`. Each file is still committed in its own transaction. The watcher scans supported files already in `staged_files` at startup and then listens for new, moved, or overwritten files. `source_files` is the project staging destination, not the watched folder.
 
 ## Run on Windows PowerShell
 
@@ -25,41 +27,44 @@ $env:PGDATABASE = "meanlifestudies"
 $env:PGUSER = "postgres"
 $securePassword = Read-Host "PostgreSQL password" -AsSecureString
 $env:PGPASSWORD = [System.Net.NetworkCredential]::new("", $securePassword).Password
-try { python .\ingest.py } finally {
+try { python .\ingest.py .\source_files\hr_employee_changes.csv } finally {
     Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue
     $securePassword.Dispose()
 }
 ```
 
-Run a sample file from the sibling sample folder:
+There are two department feed formats in `..\..\staged_files\`: HR sends CSV employee changes, while Finance sends JSONL salary updates.
 
 ```powershell
-python .\ingest.py ..\..\de_interview_sample_inputs\employees.jsonl
-python .\ingest.py ..\..\de_interview_sample_inputs\employees.csv
+python .\ingest.py ..\..\staged_files\hr_employee_changes.csv
+python .\ingest.py ..\..\staged_files\finance_salary_updates.jsonl
 ```
 
 Supported settings are `PGHOST`, `PGPORT`, `PGDATABASE`, `PGUSER`, and `PGPASSWORD`. The database/table is `meanlifestudies.de_interview.employees`. Passwords belong in environment variables, not source files.
 
 ## Input and expected output
 
-Each non-empty JSONL line must be an object with `EmployeeId`, `FirstName`, `LastName`, `Department`, `Salary`, and `UpdatedAt`. CSV files must have a header row with those fields; case-insensitive camel-case or snake-case headers are accepted (for example, `EmployeeId` or `employee_id`). Both formats require a positive employee ID, non-negative salary, and a timezone offset in `UpdatedAt`. Extra columns are ignored. These formats must represent the same employee table; arbitrary CSV schemas are not inferred.
+Every record requires `EmployeeId` and `IsActive` (`A` or `D`). CSV headers accept case-insensitive camel-case or snake-case (for example, `EmployeeId`/`employee_id`, `IsActive`/`is_active`).
 
-For `employees.jsonl` on an empty table:
+- **HR (`hr_employee_changes.csv`)**: new employees use `A` and must include all fields: `FirstName`, `LastName`, `Department`, `Salary`, and `UpdatedAt`. To remove an employee, send `EmployeeId` with `IsActive: "D"`; other fields are optional.
+- **Finance (`finance_salary_updates.jsonl`)**: send `EmployeeId`, `Salary`, and `IsActive: "A"`. `UpdatedAt` may also be sent when the employee's last-change timestamp should advance.
+
+Partial `A` rows update only the supplied fields, so one department does not overwrite another department's data. If a partial update refers to an unknown employee, that row is skipped, counted as `Skipped (unknown employee)`, and processing continues with the remaining rows. `D` deletes are idempotent. IDs must be positive, salaries non-negative, and any supplied `UpdatedAt` must include a timezone offset. Extra columns are ignored. The table stores the latest employee state; it does not store the inbound `IsActive` marker.
+
+For `hr_employee_changes.csv` on an empty table:
 
 ```text
-Input rows: 5
-Inserted or updated: 5
-Unchanged: 0
+Input rows: 3
+Inserted or updated: 2
+Deleted: 0
+Unchanged: 1
 
 employee_id | first_name | last_name | department | salary | updated_at
-1001 | Aarav | Sharma | Engineering | 85000.00 | 2026-12-21T09:00:00+00:00
-1002 | Meera | Rao | Finance | 72000.00 | 2026-12-21T09:00:00+00:00
-1003 | Arjun | Patel | Engineering | 91000.00 | 2026-12-21T09:00:00+00:00
-1004 | Diya | Kapoor | People | 68000.00 | 2026-12-21T09:00:00+00:00
-1005 | Kabir | Das | Marketing | 75500.00 | 2026-12-21T09:00:00+00:00
+2001 | Maya | Iyer | Engineering | 82000.00 | 2026-12-22T09:00:00+00:00
+2002 | Rahul | Menon | Finance | 74000.00 | 2026-12-22T09:00:00+00:00
 ```
 
-An immediate rerun reports zero inserted/updated and five unchanged rows. If a later daily file has a changed salary or department for an existing ID, that target row is updated. Employees absent from a later file are not deleted.
+The `D` record for employee 2003 is harmless if that ID is not yet in the table. To see it delete a row, first ensure employee 2003 exists in PostgreSQL. An immediate rerun then reports no changes for existing active rows. Employees absent from a file are not deleted; deletion happens only for an explicit `D` record.
 
 ## Automatic folder ingestion
 
@@ -76,59 +81,42 @@ An immediate rerun reports zero inserted/updated and five unchanged rows. If a l
    }
    ```
 
-4. Copy or save `.jsonl` or `.csv` files directly into `source_files`. The watcher handles new files, files moved into the folder, and changed/overwritten files with the same name. It waits until a file stops changing before ingestion. Other file extensions and subfolders are ignored.
+4. Have the source team save or copy `.jsonl` or `.csv` files directly into `..\..\staged_files\`. The watcher waits until a file stops changing, atomically stages it under the same name in `source_files`, and ingests that staged copy. New files, files moved into the folder, and changed/overwritten files are handled. Other file extensions and subfolders are ignored.
 
-   For example, copy one file, wait for its ingestion output, then copy the next:
-
-   ```powershell
-   Move-Item ..\..\de_interview_sample_inputs\employees_day1.jsonl .\source_files\
-   ```
-
-   After Day 1 finishes:
+   To simulate a delivery with the sample feeds, copy them into the external drop folder:
 
    ```powershell
-   Move-Item ..\..\de_interview_sample_inputs\employees_day2.jsonl .\source_files\
-   ```
-
-   After Day 2 finishes:
-
-   ```powershell
-   Move-Item ..\..\de_interview_sample_inputs\employees_day3.jsonl .\source_files\
+   Copy-Item .\source_files\hr_employee_changes_2.csv ..\..\staged_files\
+   Copy-Item .\source_files\finance_salary_updates.jsonl ..\..\staged_files\
    ```
 5. Keep the watcher running while uploading. Stop it with `Ctrl+C`.
 
-The watcher processes supported files already in `source_files` when it starts. It keeps file hashes in memory to ignore duplicate filesystem events; after a restart, existing files are scanned again, and `MERGE` makes that safe. If a load fails, the error is logged and the file is retried when it is saved again. Updating the same employee ID changes that row; new IDs are inserted, unchanged records are skipped, and employees omitted from a file are not deleted.
+The watcher processes supported files already in `staged_files` when it starts. It keeps hashes of external file contents in memory to ignore duplicate filesystem events; after a restart, external files are scanned and safely replayed through the idempotent upsert/delete logic. Each staged copy is written atomically so the loader never reads a partial copy. If a load fails, the error is logged and the file is retried when it is saved again. Updating the same active employee ID changes that row; new active IDs are inserted, unchanged records are skipped, and only explicit `D` records delete rows. Employees omitted from a file are not deleted.
+
+By default, the watcher monitors the workspace-level `staged_files` folder and stages into this project's `source_files`. Override either path when starting it:
+
+```powershell
+python .\watch_source_files.py --input-directory "C:\path\to\external_drop" --source-directory .\source_files
+```
 
 Run the input-format and watcher tests with `python -m unittest test_ingest_formats.py test_watch_source_files.py`.
 
-## Daily demonstration
+## Sample feed sequence
 
-These files use IDs `2001`–`2010` so they do not overwrite the original sample:
+The HR CSV and Finance JSONL are the first set, using IDs 2001–2003. HR adds/updates employees 2001 and 2002 and sends a delete marker for 2003. Finance raises employee 2001's salary and sends an unchanged salary for employee 2002.
 
-The base `employees.jsonl` uses today's date, 2026-12-21. Day 1, Day 2, and Day 3 represent 2026-12-22, 2026-12-23, and 2026-12-24 respectively. `UpdatedAt` records when that employee's data last changed, so unchanged rows keep their earlier timestamp in later files; this also keeps them unchanged during `MERGE`.
-
-1. Run Day 1: `python .\ingest.py ..\..\de_interview_sample_inputs\employees_day1.jsonl`. It inserts employees 2001, 2002, and 2003.
-2. Run Day 2: `python .\ingest.py ..\..\de_interview_sample_inputs\employees_day2.jsonl`. It updates employee 2001's salary, leaves employee 2002 unchanged, and inserts employee 2004. Employee 2003 is not in Day 2, so it remains in the table.
-3. Run Day 3: `python .\ingest.py ..\..\de_interview_sample_inputs\employees_day3.jsonl`. It changes employees 2001 and 2003, leaves 2002 and 2004 unchanged, and inserts employees 2005–2010.
-
-Expected counts:
-
-```text
-Day 1: Input rows: 3; Inserted or updated: 3; Unchanged: 0
-Day 2: Input rows: 3; Inserted or updated: 2; Unchanged: 1
-Day 3: Input rows: 10; Inserted or updated: 8; Unchanged: 2
-```
+The second set has the `_2` suffix and uses different employees. After loading the first set, load `hr_employee_changes_2.csv`: it adds employees 3001 and 3002 and deletes employee 2001. Then load `finance_salary_updates_2.jsonl`: it updates the salaries of employees 3001 and 3002.
 
 After any run, inspect only the demonstration rows in PostgreSQL:
 
 ```sql
 SELECT employee_id, first_name, department, salary, updated_at
 FROM de_interview.employees
-WHERE employee_id BETWEEN 2001 AND 2010
+WHERE employee_id BETWEEN 2001 AND 2003 OR employee_id BETWEEN 3001 AND 3002
 ORDER BY employee_id;
 ```
 
-After Day 3 this returns IDs 2001–2010; employee 2001 has salary `90000.00`, employee 2003 has salary `82000.00`, and IDs 2005–2010 are new. Employees missing from a later file are not deleted. Run the files in order; re-running an older file afterward applies its older values again.
+After the first set, employee 2001 has salary `97000.00`; employee 2003 is deleted if it existed before the HR feed. After the `_2` set, employee 2001 is deleted, while employees 3001 and 3002 have salaries `110000.00` and `95000.00`.
 
 ## Follow-up questions
 
@@ -138,6 +126,6 @@ After Day 3 this returns IDs 2001–2010; employee 2001 has salary `90000.00`, e
 ## Assumptions
 
 - `EmployeeId` is stable and uniquely identifies an employee.
-- The latest daily record is authoritative; ingestion uses `MERGE` to insert or update but does not delete.
-- `UpdatedAt` is supplied with a timezone. The sample values are UTC.
+- HR provides complete rows for new employees and sends `D` markers for departures. Finance sends salary-only field-level updates; updates for unknown IDs are skipped rather than creating incomplete rows or blocking other records.
+- When supplied, `UpdatedAt` must include a timezone. The sample values are UTC.
 - The employee records are fictional and demonstrate ingestion behavior; the original assignment's source records are votes.
