@@ -1,0 +1,695 @@
+INCREMENTAL EMPLOYEE INGESTION
+Beginner's project guide and hands-on practice article
+======================================================================
+
+ABOUT THIS GUIDE
+----------------
+
+This article explains the local employee-ingestion example in
+Incremental_Data_usecase/de_interview. It is written for readers who are
+learning Python, file-based ingestion, PostgreSQL, and incremental data
+processing.
+
+The project is a teaching example. Its employee rows are fictional. It
+demonstrates the incremental-ingestion idea from the assignment; it does
+not replace the assignment's original vote-data model.
+
+The companion README.md gives the quick setup. This article explains why
+the pieces exist, what happens to a delivered file, and how to practice
+the behavior step by step. The image ingestion_workflow.png shows the
+same flow visually.
+
+
+1. WHAT YOU WILL LEARN
+----------------------
+
+By exploring and running this project, you can learn how to:
+
+  * Read CSV and JSON Lines (JSONL) files in Python.
+  * Validate data before writing it to a database.
+  * Use a stable business key to identify a row.
+  * Insert new rows and update existing rows incrementally.
+  * Apply field-level updates without overwriting unrelated columns.
+  * Treat a file as a transaction: all its rows succeed or the file load
+    rolls back.
+  * Watch a directory for file-system events.
+  * Wait for a file copy to finish before reading it.
+  * Stage a file atomically so a loader cannot see a half-written copy.
+  * Configure a database connection without putting passwords in code.
+  * Test parsing and watcher behavior without needing a live database.
+
+
+2. THE PROBLEM THIS PROJECT SOLVES
+----------------------------------
+
+Imagine that two departments deliver employee changes:
+
+  * HR sends complete employee records and may send a departure marker.
+  * Finance sends salary-only changes for employees that already exist.
+
+The target database should represent the latest known state of each
+employee. It should not create a second row every time an employee is
+updated. The employee ID is the stable key used to find the target row.
+
+This is called incremental ingestion: process new information and apply
+the changes to existing state instead of rebuilding the whole table for
+every feed. In this example, "incremental" means row-level inserts,
+updates, and explicit deletes. It is not a time-window, watermark, or
+change-data-capture implementation.
+
+
+3. THE WORKFLOW AT A GLANCE
+--------------------------
+
+The local workflow is:
+
+  Source team
+      |
+      | writes or copies a .csv or .jsonl file
+      v
+  Workspace-level staged_files folder
+      |
+      | watchdog notices create / change / move
+      | watcher waits until the file stops changing
+      v
+  Project source_files folder
+      |
+      | stable file is copied atomically
+      | Python parses and validates all records
+      v
+  PostgreSQL transaction
+      |
+      +--> insert a new complete employee
+      +--> update only supplied fields
+      +--> delete on an explicit IsActive = D
+      +--> leave unchanged or skip an unknown partial update
+      |
+      v
+  Commit the file's changes
+
+The watcher stays running and waits for the next delivery.
+
+GitHub stores the project code and documentation. GitHub does not run
+this watcher or automatically deliver files to a local computer. Run
+the watcher on a machine that can access both PostgreSQL and the local
+drop folder.
+
+
+4. PROJECT FOLDERS AND PYTHON FILES
+-----------------------------------
+
+At the repository root:
+
+  staged_files/
+      The default local drop folder. Put incoming source feeds here.
+
+  Incremental_Data_usecase/
+      de_interview/
+          db.py
+          ingest.py
+          watch_source_files.py
+          source_files/
+          tests
+          requirements.txt
+          README.md
+          PROJECT_LEARNING_GUIDE.txt
+          ingestion_workflow.png
+
+The path staged_files is outside the de_interview project subfolder. From
+the de_interview directory, its relative path is ..\..\staged_files.
+
+The responsibilities of the main Python files are:
+
+  db.py
+      Reads PostgreSQL connection settings from environment variables.
+      Provides a connection helper and creates the schema and employee
+      table when required.
+
+  ingest.py
+      Reads CSV or JSONL input, validates records, and applies the
+      insert/update/delete operations. It can be run directly on one
+      file or called by the watcher.
+
+  watch_source_files.py
+      Watches the drop folder, waits for files to become stable, copies
+      them into source_files, and invokes ingest.py's loader.
+
+  test_ingest_formats.py
+      Tests file parsing, validation, and database-operation behavior
+      with mocks and temporary files.
+
+  test_watch_source_files.py
+      Tests watcher event behavior, stability handling, staging, and
+      duplicate-content handling.
+
+  source_files/
+      Project-side staging area. A delivered file is copied here under
+      its original name before ingestion. The source team should deliver
+      into staged_files, not this folder.
+
+
+5. DATABASE AND TABLE
+---------------------
+
+The default PostgreSQL connection settings are:
+
+  PGHOST      127.0.0.1
+  PGPORT      5433
+  PGDATABASE  meanlifestudies
+  PGUSER      required; for example, postgres
+  PGPASSWORD  your database password, if password authentication is used
+
+The database is meanlifestudies. The target table is:
+
+  de_interview.employees
+
+The table stores one current row per employee:
+
+  employee_id  integer, primary key
+  first_name   text, required
+  last_name    text, required
+  department   text, required
+  salary       numeric, required, non-negative
+  updated_date timestamp with time zone, source timestamp
+  updated_at   timestamp with time zone, set by PostgreSQL
+
+Additional source fields are added as nullable columns when they first
+arrive with a nonblank value. For example, a source header named
+Location Name becomes a PostgreSQL column named location_name. The
+original employee fields remain the fixed core required for creating a
+new employee.
+
+The primary key on employee_id prevents two current-state rows for the
+same employee. PostgreSQL 15 or newer is required because the complete
+record insert/update operation uses PostgreSQL MERGE.
+
+The IsActive value is an instruction in the incoming feed. It is not
+stored in the target table. A D record physically deletes the matching
+employee row; it does not mark the row inactive.
+
+
+6. UNDERSTANDING THE INPUT FEEDS
+--------------------------------
+
+Every CSV row and every JSONL object must include:
+
+  EmployeeId
+  IsActive
+
+IsActive must be A (active) or D (delete). Employee IDs must be positive
+integers.
+
+CSV files:
+
+  * Include a header row.
+  * Header matching is case-insensitive.
+  * Camel-case and snake-case names are accepted, for example
+    EmployeeId / employee_id and FirstName / first_name.
+  * Other headers are normalized to lowercase snake_case database
+    columns and added automatically when they contain data.
+
+JSONL files:
+
+  * Each non-empty line must contain one JSON object.
+  * A whole JSON array is not the expected format.
+
+A complete active record supplies the employee's first name, last name,
+department, salary, and UpdatedDate in addition to EmployeeId and
+IsActive. It can create a new employee because it contains all required
+target fields. UpdatedDate is stored in the updated_date column. For a
+partial update, UpdatedDate may be omitted and the existing value is
+preserved.
+
+Example HR CSV:
+
+  EmployeeId,FirstName,LastName,Department,Salary,UpdatedDate,IsActive
+  9901,Ada,Patel,Engineering,88000.00,2026-12-27T09:00:00+00:00,A
+
+A partial active record can contain only the fields that department is
+allowed to change. For example, Finance may send a salary and its source
+timestamp:
+
+  {"EmployeeId":9901,"Salary":93000.00,"UpdatedDate":"2026-12-27T10:00:00+00:00","IsActive":"A"}
+
+PostgreSQL sets updated_at to the current time when it inserts a row or
+changes an existing row. A feed's UpdatedDate is separate from this
+load/update timestamp. If a record's supplied values are identical to the
+stored values, no update occurs and updated_at stays unchanged. A D record
+physically deletes the row, so there is no remaining row on which to keep
+an updated_at value. Existing tables are migrated automatically: the old
+updated_at value is copied into updated_date, then updated_at is reset to
+the migration time. New feeds should use UpdatedDate; the old UpdatedAt
+header remains accepted temporarily as a compatibility alias.
+
+Additional columns can be sent in either CSV or JSONL without changing
+the Python model or SQL for each new field. For example, Location becomes
+location, and Location Name becomes location_name. The loader infers a
+new column's type from the nonblank values in the file:
+
+  integer-like values       BIGINT (NUMERIC when outside its range)
+  decimal values            NUMERIC
+  true / false              BOOLEAN
+  ISO date                  DATE
+  ISO timestamp             TIMESTAMP or TIMESTAMPTZ
+  JSON object or array      JSONB
+  uncertain or mixed values TEXT
+
+The inference is conservative for digit strings with leading zeroes:
+those are stored as TEXT to avoid losing the zeroes. A column's type is
+chosen when that database column is first created. Later feeds do not
+silently change an existing column's type; incompatible values fail the
+file transaction and need an explicit type migration.
+
+The timestamp must include a time-zone offset, such as +00:00 or Z.
+Salary values must be finite and non-negative. In CSV, blank cells are
+treated as fields not supplied, so they do not erase existing values.
+Blank or null values for any optional field are treated as not supplied.
+Invalid nonblank values are rejected; a row without all core fields
+required for a new employee cannot create one.
+
+CSV uses double quotes to delimit quoted values. Single quotes are
+ordinary data characters. For example, write Bangalore rather than
+'Bangalore' if the stored location should not include quote characters.
+
+Example delete record:
+
+  {"EmployeeId":9901,"IsActive":"D"}
+
+A delete record needs no personal or salary fields. Deleting an ID that
+does not exist is harmless.
+
+
+7. HOW INCREMENTAL UPDATES WORK
+-------------------------------
+
+The employee_id is used to match an incoming record to a target row.
+
+Complete active record:
+
+  * If employee_id does not exist, insert a row.
+  * If it exists, update it only when one or more values changed.
+  * If the values are already identical, leave the row as it is.
+
+Partial active record:
+
+  * Update only the fields present in that record.
+  * Do not overwrite other employee fields with nulls.
+  * A new custom field in a partial record is added to the table and
+    updated for an existing employee.
+  * If the employee ID does not exist, skip and count that record.
+    A salary-only feed cannot create an employee with missing names or
+    department.
+
+Delete record:
+
+  * Delete the matching employee ID.
+  * Do not delete employees merely because they are absent from a file.
+
+Schema evolution:
+
+  * A new field with data adds a nullable database column automatically.
+  * If a later file omits a field, keep the database column and its
+    stored values. Omission is not a request to drop data.
+  * A blank or null field does not clear an existing value. This example
+    has no automatic clear-field operation; use a deliberate SQL update
+    or add an explicit clear marker if clearing is required.
+  * Column names are normalized to lowercase snake_case. For example,
+    Location Name becomes location_name. Collisions with existing core
+    columns or duplicate normalized names are rejected.
+
+For example, if the table contains employee 9901 with salary 88000, a
+Finance record with EmployeeId 9901 and Salary 93000 changes the salary
+without changing the name or department. A second identical salary
+record does not count as a change.
+
+This is a current-state table, not a history table. Each employee has one
+current row; previous values are not kept as a change log.
+
+
+8. FILE TRANSACTIONS AND ERROR HANDLING
+---------------------------------------
+
+The loader reads and validates the input file before applying its
+records. The database operations for one file run in one transaction:
+
+  * If every operation succeeds, the transaction commits.
+  * If a database error occurs, that file's transaction rolls back.
+  * A validation error prevents that file from being applied.
+  * Other files can still be processed independently.
+
+This avoids leaving half of a file's rows written when another row in
+the same file is invalid. The printed summary reports input rows,
+inserted or updated records, deletes, unknown partial updates skipped,
+and unchanged rows.
+
+The watcher does not keep a durable processing ledger. It remembers
+content hashes in memory to ignore repeated file-system notifications
+while that watcher process is running. On restart, it scans files still
+in staged_files and may process them again. The database operations are
+designed to be safe to repeat for the same feed, but keeping old and new
+feeds together can replay historical changes. Keep only the feeds you
+intend to replay in the drop folder. For production, add durable
+file/run tracking and an archive or quarantine process.
+
+Automatic schema changes run in the same transaction as the file's row
+changes. If the file fails, its newly added columns and row changes
+roll back together.
+
+
+9. SET UP THE PROJECT
+---------------------
+
+Requirements:
+
+  * Python 3.10 or newer (the project uses modern Python type syntax).
+  * PostgreSQL 15 or newer.
+  * A PostgreSQL database user with permission to create the schema and
+    table, add columns, and insert, update, and delete employee rows.
+
+Open PowerShell in the de_interview directory. Install the project's
+dependencies:
+
+  python -m pip install -r requirements.txt
+
+Set connection variables in the same PowerShell window. Replace
+postgres with your actual PostgreSQL user:
+
+  $env:PGHOST = "127.0.0.1"
+  $env:PGPORT = "5433"
+  $env:PGDATABASE = "meanlifestudies"
+  $env:PGUSER = "postgres"
+
+Enter the password without putting it in the source code:
+
+  $securePassword = Read-Host "PostgreSQL password" -AsSecureString
+  $env:PGPASSWORD = [System.Net.NetworkCredential]::new("", $securePassword).Password
+
+These environment variables apply to that PowerShell process. If you
+open another terminal, set them there too. The password should not be
+saved in a feed file or committed to the repository.
+
+The schema and table are created by the ingestion code when a valid load
+is applied. You do not have to create them manually first.
+
+
+10. RUN THE AUTOMATIC WATCHER
+-----------------------------
+
+From the de_interview directory, start the watcher:
+
+  python .\watch_source_files.py
+
+By default, it watches the repository-level staged_files folder and
+stages copies into this project's source_files folder. Keep the process
+running while files are delivered. The watcher tests its PostgreSQL
+connection at startup; a missing PGUSER or unavailable database is
+reported immediately.
+
+To use a different local drop folder:
+
+  python .\watch_source_files.py --input-directory "D:\team_drop"
+
+To change the project-side staging directory too:
+
+  python .\watch_source_files.py --input-directory "D:\team_drop" --source-directory "D:\project_stage"
+
+Stop the watcher with Ctrl+C. The password cleanup commands shown below
+also remove the password from the current PowerShell environment when
+the process exits:
+
+  try {
+      python .\watch_source_files.py
+  } finally {
+      Remove-Item Env:PGPASSWORD -ErrorAction SilentlyContinue
+      $securePassword.Dispose()
+  }
+
+For a complete secure start sequence, put the environment setup and
+watcher command in one PowerShell session, with the watcher inside the
+try/finally block.
+
+
+11. PRACTICE WITH TWO MATCHING FEEDS
+------------------------------------
+
+Use a unique employee ID, such as 9901, so you do not overwrite another
+demonstration row. For a clean practice run, first stop the watcher and
+reset only the demonstration table if you are certain its rows can be
+removed (see the warning in section 13).
+
+Step 1: Create an HR CSV named hr_employee_changes.csv in staged_files:
+
+  EmployeeId,FirstName,LastName,Department,Salary,UpdatedDate,IsActive
+  9901,Ada,Patel,Engineering,88000.00,2026-12-27T09:00:00+00:00,A
+
+Step 2: Start the watcher and wait for the HR file to finish loading.
+The loader should report one inserted or updated employee.
+
+Step 3: Create a Finance JSONL file named
+finance_salary_updates.jsonl in staged_files:
+
+  {"EmployeeId":9901,"Salary":93000.00,"UpdatedDate":"2026-12-27T10:00:00+00:00","IsActive":"A"}
+
+The loader should report one changed employee. The name and department
+remain Ada Patel and Engineering; the salary becomes 93000.00.
+
+Step 4: Query PostgreSQL to confirm the final row:
+
+  SELECT employee_id, first_name, last_name, department, salary, updated_date, updated_at
+  FROM de_interview.employees
+  WHERE employee_id = 9901;
+
+Step 5: Send a delete record in a new supported file:
+
+  {"EmployeeId":9901,"IsActive":"D"}
+
+After it loads, the SELECT query should return no row for employee 9901.
+
+Deliver HR before Finance and wait for HR to finish. A salary-only
+Finance record for an employee that has not been inserted will be
+skipped as an unknown partial update.
+
+
+12. WHAT THE WATCHER DOES INTERNALLY
+------------------------------------
+
+The watcher is built with watchdog:
+
+  1. It starts a filesystem observer on the top level of the input
+     directory. It supports .csv and .jsonl files.
+  2. Create, modify, and move events schedule the affected file.
+  3. A short quiet period groups rapid notifications. A stability check
+     polls the file size and modification time to avoid reading while
+     another process is still writing it.
+  4. The watcher computes a SHA-256 hash. If the same file content has
+     already succeeded in the current watcher process, duplicate events
+     are ignored.
+  5. It copies the external file into a temporary file under
+     source_files, flushes it, then atomically replaces the destination.
+  6. The loader parses and validates the staged copy and applies it to
+     PostgreSQL.
+  7. After a successful load, the watcher remembers the hash. If the
+     source changes during processing, it schedules the latest content.
+
+The watcher also scans supported files already in the input folder when
+it starts. Files remain in staged_files after processing; the watcher
+does not automatically move or delete them.
+
+
+13. CHECK THE RESULTS AND RESET SAFELY
+--------------------------------------
+
+Inspect the employee state:
+
+  SELECT employee_id, first_name, last_name, department, salary, updated_date, updated_at
+  FROM de_interview.employees
+  ORDER BY employee_id;
+
+For a test-only reset, the SQL is:
+
+  TRUNCATE TABLE de_interview.employees;
+
+WARNING: TRUNCATE permanently removes every employee row in this table.
+Do not run it against data you need to keep. For a predictable test,
+stop the watcher, truncate the table, ensure staged_files contains only
+the feeds you want replayed, and then start the watcher again.
+
+If you truncate while the watcher is running, it will not necessarily
+replay unchanged files immediately. Restarting it causes a startup scan,
+so existing input files may be applied again.
+
+
+14. RUN THE LOADER WITHOUT WATCHING
+-----------------------------------
+
+The watcher is optional. To process one file manually, from the project
+directory run:
+
+  python .\ingest.py ..\..\staged_files\hr_employee_changes.csv
+
+The command prints the load summary and current table rows. Use this
+mode when learning the parser or troubleshooting a single feed. The
+watcher uses the same loader after it stages a file.
+
+
+15. RUN THE TESTS
+-----------------
+
+From the de_interview directory:
+
+  python -m unittest test_ingest_formats.py test_watch_source_files.py
+
+These tests use temporary directories and mocks for database operations.
+They check supported formats, invalid records, incremental SQL behavior,
+file stability, staging, and duplicate-content handling. The tests do
+not need a running PostgreSQL instance.
+
+
+16. TROUBLESHOOTING
+-------------------
+
+Error: "Set PGUSER before connecting to PostgreSQL."
+
+  Set PGUSER in the PowerShell window where you run the watcher. It must
+  be a PostgreSQL login name, not a SQL statement.
+
+Error: "Cannot connect to PostgreSQL."
+
+  Confirm PostgreSQL is running and verify PGHOST, PGPORT, PGDATABASE,
+  PGUSER, and PGPASSWORD. This demo defaults to port 5433, which may
+  differ from your local PostgreSQL installation.
+
+The watcher starts but does not process a file.
+
+  Confirm the file is directly in staged_files, has a .csv or .jsonl
+  extension, and the watcher is still running. Files in nested folders
+  are not watched.
+
+The watcher says a file did not become stable.
+
+  The source application may still be writing it, or a network drive may
+  report file metadata slowly. Wait for the upload to finish and save or
+  copy the file again.
+
+The file is staged but the load fails.
+
+  Read the logged error. Check required headers, EmployeeId,
+  IsActive, salary, and timezone-aware UpdatedDate values. A validation
+  failure prevents that file from changing the database. Correct the
+  feed and save it again.
+
+Finance rows are skipped as unknown employees.
+
+  Load the corresponding complete HR records first. Partial salary
+  records cannot create employee rows.
+
+
+17. PRACTICE EXERCISES
+----------------------
+
+Exercise A - Insert and update
+
+  Load the HR example for employee 9901, then load the Finance salary
+  change. Query after each file. Identify which columns changed and
+  which remained the same.
+
+Exercise B - Idempotency
+
+  Save an identical active record twice. Compare the printed counts.
+  The second application should not rewrite unchanged values.
+
+Exercise C - Unknown partial update
+
+  Send a salary update for an ID that does not exist. Confirm it is
+  counted as skipped and no incomplete row is inserted. Then insert a
+  complete HR row for that ID and retry the salary update.
+
+Exercise D - Explicit delete
+
+  Insert a complete row, then send IsActive = D for that ID. Verify that
+  the row is gone. Also verify that an unrelated employee remains.
+
+Exercise E - Validation failure
+
+  Try a non-positive employee ID, an invalid IsActive value, a negative
+  salary, or a timestamp without a time-zone offset. Read the error,
+  correct the file, and save it again.
+
+Exercise F - Watcher versus manual loading
+
+  Load one file with ingest.py, then deliver another file while the
+  watcher is running. Compare the output and database state. Both paths
+  use the same loader.
+
+Exercise G - Add a custom field
+
+  Add a Location column with values to an HR or Finance feed. Save it
+  into staged_files and wait for ingestion. Query
+  information_schema.columns to find the new location column, then query
+  its employee values. The name should be normalized and its type
+  inferred from the values.
+
+Exercise H - Omit a field later
+
+  Send another update for the same employee without a Location field.
+  Confirm that the location column and existing value remain. Then send
+  a blank value and confirm it also leaves the stored value unchanged.
+
+
+18. LIMITATIONS AND PRODUCTION NEXT STEPS
+-----------------------------------------
+
+This project is intentionally small and local. It does not provide:
+
+  * A durable file-processing ledger or exactly-once delivery guarantee.
+  * Automatic archiving, quarantine, alerting, or retry scheduling.
+  * Per-row rejection while accepting the rest of an invalid file.
+  * A historical audit table of previous employee values.
+  * Distributed coordination for multiple watcher instances.
+  * Authentication or encryption for a production deployment.
+  * Automatic type changes for a dynamic column after its first type is
+    inferred. Such changes need an explicit schema migration.
+
+For a production pipeline, consider adding durable file IDs and run
+records, checksums stored in PostgreSQL, quarantine for invalid files,
+structured logs and alerts, a retention policy, and a deployment method
+that supervises the watcher. Define how late, duplicate, and out-of-order
+feeds should be handled before relying on them for business data.
+
+
+19. GLOSSARY
+------------
+
+  Incremental ingestion
+      Applying new or changed records to existing target state rather
+      than rebuilding the whole target for every delivery.
+
+  Business key
+      A stable identifier used to find the same real-world entity.
+      Here, employee_id is the business key.
+
+  Upsert
+      A combined insert-or-update behavior. Here, complete employee
+      records insert a missing ID or update changed values.
+
+  Partial update
+      A change that supplies only some columns. The loader updates only
+      those columns and preserves the others.
+
+  Transaction
+      A group of database changes that commits together or rolls back
+      together.
+
+  Atomic file replacement
+      A staging technique that writes a temporary copy first and then
+      swaps it into place, preventing readers from seeing a partial
+      destination file.
+
+  Idempotent operation
+      An operation that can be repeated without changing the result
+      after the first successful application, for the same data and
+      ordering. This does not replace durable file tracking.
+
+
+END OF ARTICLE
+======================================================================
