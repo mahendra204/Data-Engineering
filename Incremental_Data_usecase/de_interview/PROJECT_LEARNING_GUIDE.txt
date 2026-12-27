@@ -170,7 +170,8 @@ The table stores one current row per employee:
   last_name    text, required
   department   text, required
   salary       numeric, required, non-negative
-  updated_at   timestamp with time zone, required
+  updated_date timestamp with time zone, source timestamp
+  updated_at   timestamp with time zone, set by PostgreSQL
 
 Additional source fields are added as nullable columns when they first
 arrive with a nonblank value. For example, a source header named
@@ -213,19 +214,32 @@ JSONL files:
   * A whole JSON array is not the expected format.
 
 A complete active record supplies the employee's first name, last name,
-department, salary, and updated timestamp in addition to EmployeeId and
+department, salary, and UpdatedDate in addition to EmployeeId and
 IsActive. It can create a new employee because it contains all required
-target fields.
+target fields. UpdatedDate is stored in the updated_date column. For a
+partial update, UpdatedDate may be omitted and the existing value is
+preserved.
 
 Example HR CSV:
 
-  EmployeeId,FirstName,LastName,Department,Salary,UpdatedAt,IsActive
+  EmployeeId,FirstName,LastName,Department,Salary,UpdatedDate,IsActive
   9901,Ada,Patel,Engineering,88000.00,2026-12-27T09:00:00+00:00,A
 
 A partial active record can contain only the fields that department is
-allowed to change. For example, Finance may send a salary and timestamp:
+allowed to change. For example, Finance may send a salary and its source
+timestamp:
 
-  {"EmployeeId":9901,"Salary":93000.00,"UpdatedAt":"2026-12-27T10:00:00+00:00","IsActive":"A"}
+  {"EmployeeId":9901,"Salary":93000.00,"UpdatedDate":"2026-12-27T10:00:00+00:00","IsActive":"A"}
+
+PostgreSQL sets updated_at to the current time when it inserts a row or
+changes an existing row. A feed's UpdatedDate is separate from this
+load/update timestamp. If a record's supplied values are identical to the
+stored values, no update occurs and updated_at stays unchanged. A D record
+physically deletes the row, so there is no remaining row on which to keep
+an updated_at value. Existing tables are migrated automatically: the old
+updated_at value is copied into updated_date, then updated_at is reset to
+the migration time. New feeds should use UpdatedDate; the old UpdatedAt
+header remains accepted temporarily as a compatibility alias.
 
 Additional columns can be sent in either CSV or JSONL without changing
 the Python model or SQL for each new field. For example, Location becomes
@@ -425,7 +439,7 @@ removed (see the warning in section 13).
 
 Step 1: Create an HR CSV named hr_employee_changes.csv in staged_files:
 
-  EmployeeId,FirstName,LastName,Department,Salary,UpdatedAt,IsActive
+  EmployeeId,FirstName,LastName,Department,Salary,UpdatedDate,IsActive
   9901,Ada,Patel,Engineering,88000.00,2026-12-27T09:00:00+00:00,A
 
 Step 2: Start the watcher and wait for the HR file to finish loading.
@@ -434,14 +448,14 @@ The loader should report one inserted or updated employee.
 Step 3: Create a Finance JSONL file named
 finance_salary_updates.jsonl in staged_files:
 
-  {"EmployeeId":9901,"Salary":93000.00,"UpdatedAt":"2026-12-27T10:00:00+00:00","IsActive":"A"}
+  {"EmployeeId":9901,"Salary":93000.00,"UpdatedDate":"2026-12-27T10:00:00+00:00","IsActive":"A"}
 
 The loader should report one changed employee. The name and department
 remain Ada Patel and Engineering; the salary becomes 93000.00.
 
 Step 4: Query PostgreSQL to confirm the final row:
 
-  SELECT employee_id, first_name, last_name, department, salary, updated_at
+  SELECT employee_id, first_name, last_name, department, salary, updated_date, updated_at
   FROM de_interview.employees
   WHERE employee_id = 9901;
 
@@ -487,7 +501,7 @@ does not automatically move or delete them.
 
 Inspect the employee state:
 
-  SELECT employee_id, first_name, last_name, department, salary, updated_at
+  SELECT employee_id, first_name, last_name, department, salary, updated_date, updated_at
   FROM de_interview.employees
   ORDER BY employee_id;
 
@@ -560,7 +574,7 @@ The watcher says a file did not become stable.
 The file is staged but the load fails.
 
   Read the logged error. Check required headers, EmployeeId,
-  IsActive, salary, and timezone-aware UpdatedAt values. A validation
+  IsActive, salary, and timezone-aware UpdatedDate values. A validation
   failure prevents that file from changing the database. Correct the
   feed and save it again.
 

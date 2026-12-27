@@ -23,30 +23,32 @@ class EmployeeRecord:
     last_name: str | None = None
     department: str | None = None
     salary: Decimal | None = None
-    updated_at: datetime | None = None
+    updated_date: datetime | None = None
     extra_fields: dict[str, object] = field(default_factory=dict)
 
 
 MERGE_SQL = f"""
 MERGE INTO {TABLE_NAME} AS target
 USING (VALUES (%s, %s, %s, %s, %s, %s)) AS source (
-    employee_id, first_name, last_name, department, salary, updated_at
+    employee_id, first_name, last_name, department, salary, updated_date
 )
 ON target.employee_id = source.employee_id
 WHEN MATCHED AND (
-    target.first_name, target.last_name, target.department, target.salary, target.updated_at
+    target.first_name, target.last_name, target.department, target.salary, target.updated_date
 ) IS DISTINCT FROM (
-    source.first_name, source.last_name, source.department, source.salary, source.updated_at
+    source.first_name, source.last_name, source.department, source.salary, source.updated_date
 ) THEN UPDATE SET
     first_name = source.first_name,
     last_name = source.last_name,
     department = source.department,
     salary = source.salary,
-    updated_at = source.updated_at
+    updated_date = source.updated_date,
+    updated_at = CURRENT_TIMESTAMP
 WHEN NOT MATCHED THEN INSERT (
-    employee_id, first_name, last_name, department, salary, updated_at
+    employee_id, first_name, last_name, department, salary, updated_date, updated_at
 ) VALUES (
-    source.employee_id, source.first_name, source.last_name, source.department, source.salary, source.updated_at
+    source.employee_id, source.first_name, source.last_name, source.department, source.salary,
+    source.updated_date, CURRENT_TIMESTAMP
 )
 """
 
@@ -57,7 +59,7 @@ EMPLOYEE_FIELDS = (
     ("last_name", "last_name"),
     ("department", "department"),
     ("salary", "salary"),
-    ("updated_at", "updated_at"),
+    ("updated_date", "updated_date"),
 )
 
 EMPLOYEE_EXISTS_SQL = f"SELECT EXISTS (SELECT 1 FROM {TABLE_NAME} WHERE employee_id = %s)"
@@ -77,13 +79,15 @@ CSV_HEADERS = {
     "last_name": "LastName",
     "department": "Department",
     "salary": "Salary",
-    "updatedat": "UpdatedAt",
-    "updated_at": "UpdatedAt",
+    "updateddate": "UpdatedDate",
+    "updated_date": "UpdatedDate",
+    "updatedat": "UpdatedDate",
+    "updated_at": "UpdatedDate",
     "isactive": "IsActive",
     "is_active": "IsActive",
 }
 REQUIRED_FIELDS = {"EmployeeId", "IsActive"}
-EMPLOYEE_COLUMN_NAMES = {column for _, column in EMPLOYEE_FIELDS} | {"employee_id"}
+EMPLOYEE_COLUMN_NAMES = {column for _, column in EMPLOYEE_FIELDS} | {"employee_id", "updated_at"}
 TABLE_IDENTIFIER = sql.Identifier(SCHEMA_NAME, "employees")
 
 INFERRED_COLUMN_METADATA = {
@@ -293,10 +297,10 @@ def parse_employee(
         department = _parse_text_field(employee_fields, "Department")
         salary_value = employee_fields.get("Salary")
         salary = Decimal(str(salary_value)) if _is_supplied(salary_value) else None
-        updated_at_value = employee_fields.get("UpdatedAt")
-        updated_at = (
-            datetime.fromisoformat(str(updated_at_value).replace("Z", "+00:00"))
-            if _is_supplied(updated_at_value)
+        updated_date_value = employee_fields.get("UpdatedDate")
+        updated_date = (
+            datetime.fromisoformat(str(updated_date_value).replace("Z", "+00:00"))
+            if _is_supplied(updated_date_value)
             else None
         )
     except (KeyError, TypeError, ValueError, InvalidOperation) as exc:
@@ -306,9 +310,9 @@ def parse_employee(
         raise ValueError(f"Employee ID must be positive on {source_format} line {line_number}.")
     if salary is not None and (not salary.is_finite() or salary < 0):
         raise ValueError(f"Salary must be a finite, non-negative number on {source_format} line {line_number}.")
-    if updated_at is not None and (updated_at.tzinfo is None or updated_at.utcoffset() is None):
-        raise ValueError(f"UpdatedAt must include a timezone offset on {source_format} line {line_number}.")
-    if all(value is None for value in (first_name, last_name, department, salary, updated_at)) and not extra_fields:
+    if updated_date is not None and (updated_date.tzinfo is None or updated_date.utcoffset() is None):
+        raise ValueError(f"UpdatedDate must include a timezone offset on {source_format} line {line_number}.")
+    if all(value is None for value in (first_name, last_name, department, salary, updated_date)) and not extra_fields:
         raise ValueError(f"Active employee record has no fields to update on {source_format} line {line_number}.")
 
     return EmployeeRecord(
@@ -318,7 +322,7 @@ def parse_employee(
         last_name=last_name,
         department=department,
         salary=salary,
-        updated_at=updated_at,
+        updated_date=updated_date,
         extra_fields=extra_fields,
     )
 
@@ -457,20 +461,25 @@ def _execute_dynamic_upsert(
         sql.SQL("{} = EXCLUDED.{}").format(sql.Identifier(column), sql.Identifier(column))
         for column in columns
     )
+    assignments += sql.SQL(", updated_at = CURRENT_TIMESTAMP")
     target_values = sql.SQL(", ").join(
         sql.SQL("target.{}").format(sql.Identifier(column)) for column in columns
     )
     excluded_values = sql.SQL(", ").join(
         sql.SQL("EXCLUDED.{}").format(sql.Identifier(column)) for column in columns
     )
+    value_expressions = [sql.Placeholder() for _ in identifiers]
+    value_expressions.append(sql.SQL("CURRENT_TIMESTAMP"))
     statement = sql.SQL(
         "INSERT INTO {} AS target ({}) VALUES ({}) "
         "ON CONFLICT (employee_id) DO UPDATE SET {} "
         "WHERE ({}) IS DISTINCT FROM ({})"
     ).format(
         TABLE_IDENTIFIER,
-        sql.SQL(", ").join(sql.Identifier(column) for column in identifiers),
-        sql.SQL(", ").join(sql.Placeholder() for _ in identifiers),
+        sql.SQL(", ").join(
+            [*(sql.Identifier(column) for column in identifiers), sql.Identifier("updated_at")]
+        ),
+        sql.SQL(", ").join(value_expressions),
         assignments,
         target_values,
         excluded_values,
@@ -490,7 +499,7 @@ def _execute_dynamic_update(
         sql.SQL("target.{}").format(sql.Identifier(column)) for column in columns
     )
     statement = sql.SQL(
-        "UPDATE {} AS target SET ({}) = ({}) "
+        "UPDATE {} AS target SET ({}) = ({}), updated_at = CURRENT_TIMESTAMP "
         "WHERE target.employee_id = %s AND ({}) IS DISTINCT FROM ({})"
     ).format(
         TABLE_IDENTIFIER,
@@ -545,7 +554,7 @@ def _apply_employees(
                             employee.last_name,
                             employee.department,
                             employee.salary,
-                            employee.updated_at,
+                            employee.updated_date,
                         ),
                     )
                     inserted_or_updated += cursor.rowcount
@@ -568,7 +577,8 @@ def _apply_employees(
                         placeholders = ", ".join("%s" for _ in fields)
                         distinct_columns = ", ".join(column for _, column, _ in fields)
                         statement = (
-                            f"UPDATE {TABLE_NAME} SET ({columns}) = ({placeholders}) "
+                            f"UPDATE {TABLE_NAME} SET ({columns}) = ({placeholders}), "
+                            "updated_at = CURRENT_TIMESTAMP "
                             f"WHERE employee_id = %s "
                             f"AND ({distinct_columns}) IS DISTINCT FROM ({placeholders})"
                         )
@@ -589,29 +599,32 @@ def _apply_employees(
 
 
 def load_employees(file_path: Path, connection: psycopg.Connection | None = None) -> None:
-    employees = read_employees(file_path)
-    if connection is None:
-        with get_connection() as active_connection:
-            inserted_or_updated, deleted, skipped_unknown, column_names, results = _apply_employees(
-                employees,
-                active_connection,
-            )
-    else:
-        with connection.transaction():
-            inserted_or_updated, deleted, skipped_unknown, column_names, results = _apply_employees(
-                employees,
-                connection,
-            )
+    try:
+        employees = read_employees(file_path)
+        if connection is None:
+            with get_connection() as active_connection:
+                inserted_or_updated, deleted, skipped_unknown, column_names, results = _apply_employees(
+                    employees,
+                    active_connection,
+                )
+        else:
+            with connection.transaction():
+                inserted_or_updated, deleted, skipped_unknown, column_names, results = _apply_employees(
+                    employees,
+                    connection,
+                )
 
-    print(f"Input rows: {len(employees)}")
-    print(f"Inserted or updated: {inserted_or_updated}")
-    print(f"Deleted: {deleted}")
-    print(f"Skipped (unknown employee): {skipped_unknown}")
-    print(f"Unchanged: {len(employees) - inserted_or_updated - deleted - skipped_unknown}")
-    print()
-    print(" | ".join(column_names))
-    for row in results:
-        print(" | ".join(value.isoformat() if isinstance(value, (date, datetime)) else str(value) for value in row))
+        print(f"Input rows: {len(employees)}")
+        print(f"Inserted or updated: {inserted_or_updated}")
+        print(f"Deleted: {deleted}")
+        print(f"Skipped (unknown employee): {skipped_unknown}")
+        print(f"Unchanged: {len(employees) - inserted_or_updated - deleted - skipped_unknown}")
+        print()
+        print(" | ".join(column_names))
+        for row in results:
+            print(" | ".join(value.isoformat() if isinstance(value, (date, datetime)) else str(value) for value in row))
+    finally:
+        print("=====================", flush=True)
 
 
 def main() -> int:

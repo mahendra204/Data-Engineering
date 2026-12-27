@@ -74,14 +74,14 @@ Every record requires `EmployeeId` and `IsActive` (`A` for active, `D` for delet
 **HR CSV:** a new employee needs a complete active record:
 
 ```csv
-EmployeeId,FirstName,LastName,Department,Salary,UpdatedAt,IsActive
+EmployeeId,FirstName,LastName,Department,Salary,UpdatedDate,IsActive
 9901,Ada,Patel,Engineering,88000.00,2026-12-27T09:00:00+00:00,A
 ```
 
 **Finance JSONL:** each line is a separate JSON object. A salary-only update changes only the supplied field:
 
 ```jsonl
-{"EmployeeId":9901,"Salary":93000.00,"UpdatedAt":"2026-12-27T10:00:00+00:00","IsActive":"A"}
+{"EmployeeId":9901,"Salary":93000.00,"UpdatedDate":"2026-12-27T10:00:00+00:00","IsActive":"A"}
 ```
 
 Behavior to expect:
@@ -92,7 +92,7 @@ Behavior to expect:
 - Unchanged values are not rewritten. Each file succeeds or rolls back as a whole transaction.
 - Deliver an HR feed before its matching Finance feed, and wait for HR ingestion to finish. Finance updates need the employee row to exist first.
 
-`UpdatedAt`, when supplied, must include a timezone offset. Salaries must be finite and non-negative.
+`UpdatedDate` is the source record timestamp. It must include a timezone offset when supplied and is required when inserting a new employee. PostgreSQL sets `updated_at` to the current time whenever a row is inserted or its data changes; unchanged rows keep their prior `updated_at`. A hard delete removes the row, so no `updated_at` remains for it. Legacy `UpdatedAt` input headers are accepted as `UpdatedDate` for existing feeds; new feeds should use `UpdatedDate`. Salaries must be finite and non-negative.
 
 ### Automatic columns for new fields
 
@@ -120,7 +120,7 @@ CSV uses double quotes for quoted values. Single quotes are literal characters; 
 The target is database `meanlifestudies`, schema `de_interview`, table `employees`:
 
 ```sql
-SELECT employee_id, first_name, last_name, department, salary, updated_at
+SELECT employee_id, first_name, last_name, department, salary, updated_date, updated_at
 FROM de_interview.employees
 ORDER BY employee_id;
 ```

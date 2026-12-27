@@ -8,6 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+from db import CREATE_EMPLOYEES_TABLE_SQL, create_schema_and_table
 from ingest import (
     DELETE_SQL,
     EMPLOYEE_EXISTS_SQL,
@@ -20,9 +21,28 @@ from ingest import (
 
 
 class IngestFormatTests(unittest.TestCase):
+    def test_existing_table_migrates_source_timestamp_only_once(self) -> None:
+        connection = MagicMock()
+        connection.execute.return_value.fetchone.side_effect = [(False,), (True,)]
+
+        create_schema_and_table(connection)
+        create_schema_and_table(connection)
+
+        statements = [call.args[0] for call in connection.execute.call_args_list]
+        self.assertIn("updated_date TIMESTAMPTZ NOT NULL", CREATE_EMPLOYEES_TABLE_SQL)
+        self.assertIn("updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP", CREATE_EMPLOYEES_TABLE_SQL)
+        self.assertEqual(
+            statements.count(f"UPDATE de_interview.employees SET updated_date = updated_at"),
+            1,
+        )
+        self.assertEqual(
+            statements.count("UPDATE de_interview.employees SET updated_at = CURRENT_TIMESTAMP"),
+            1,
+        )
+
     def test_csv_accepts_snake_case_headers(self) -> None:
         contents = (
-            "employee_id,first_name,last_name,department,salary,updated_at,is_active\n"
+            "employee_id,first_name,last_name,department,salary,updated_date,is_active\n"
             "42,Ada,Lovelace,Engineering,95000.00,2026-12-21T09:00:00+00:00,A\n"
         )
         with tempfile.TemporaryDirectory() as temporary_directory:
@@ -38,7 +58,23 @@ class IngestFormatTests(unittest.TestCase):
         self.assertEqual(employees[0].last_name, "Lovelace")
         self.assertEqual(employees[0].department, "Engineering")
         self.assertEqual(employees[0].salary, Decimal("95000.00"))
-        self.assertEqual(employees[0].updated_at, datetime.fromisoformat("2026-12-21T09:00:00+00:00"))
+        self.assertEqual(employees[0].updated_date, datetime.fromisoformat("2026-12-21T09:00:00+00:00"))
+
+    def test_legacy_updated_at_header_maps_to_source_updated_date(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            csv_path = Path(temporary_directory) / "legacy_feed.csv"
+            csv_path.write_text(
+                "EmployeeId,UpdatedAt,IsActive\n"
+                "42,2026-12-21T09:00:00+00:00,A\n",
+                encoding="utf-8",
+            )
+
+            employees = read_employees(csv_path)
+
+        self.assertEqual(
+            employees[0].updated_date,
+            datetime.fromisoformat("2026-12-21T09:00:00+00:00"),
+        )
 
     def test_jsonl_delete_record_needs_only_employee_id_and_status(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
@@ -105,7 +141,7 @@ class IngestFormatTests(unittest.TestCase):
 
     def test_new_csv_column_is_added_and_inserted(self) -> None:
         contents = (
-            "EmployeeId,FirstName,LastName,Department,Salary,UpdatedAt,IsActive,Location\n"
+            "EmployeeId,FirstName,LastName,Department,Salary,UpdatedDate,IsActive,Location\n"
             "9001,Asha,Patel,Engineering,88000.00,2026-12-27T09:00:00+00:00,A,Bangalore\n"
         )
         with tempfile.TemporaryDirectory() as temporary_directory:
@@ -117,7 +153,8 @@ class IngestFormatTests(unittest.TestCase):
             cursor.fetchall.side_effect = [
                 [],
                 [(9001, "Asha", "Patel", "Engineering", Decimal("88000.00"),
-                  datetime.fromisoformat("2026-12-27T09:00:00+00:00"), "Bangalore")],
+                  datetime.fromisoformat("2026-12-27T09:00:00+00:00"),
+                  datetime.fromisoformat("2026-12-27T10:00:00+00:00"), "Bangalore")],
             ]
             cursor.description = [
                 SimpleNamespace(name="employee_id"),
@@ -125,6 +162,7 @@ class IngestFormatTests(unittest.TestCase):
                 SimpleNamespace(name="last_name"),
                 SimpleNamespace(name="department"),
                 SimpleNamespace(name="salary"),
+                SimpleNamespace(name="updated_date"),
                 SimpleNamespace(name="updated_at"),
                 SimpleNamespace(name="location"),
             ]
@@ -160,6 +198,8 @@ class IngestFormatTests(unittest.TestCase):
                 "Bangalore",
             ),
         )
+        self.assertIn("updated_at", insert_call.args[0].as_string(None))
+        self.assertIn("CURRENT_TIMESTAMP", insert_call.args[0].as_string(None))
         self.assertIn("Bangalore", output.getvalue())
 
     def test_partial_update_can_write_a_new_extra_column(self) -> None:
@@ -185,7 +225,8 @@ class IngestFormatTests(unittest.TestCase):
         )
         self.assertEqual(
             update_call.args[0].as_string(None),
-            'UPDATE "de_interview"."employees" AS target SET ("work_location") = (%s) '
+            'UPDATE "de_interview"."employees" AS target SET ("work_location") = (%s), '
+            'updated_at = CURRENT_TIMESTAMP '
             'WHERE target.employee_id = %s AND (target."work_location") IS DISTINCT FROM (%s)',
         )
         self.assertEqual(update_call.args[1], ("Chennai", 42, "Chennai"))
@@ -194,7 +235,7 @@ class IngestFormatTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary_directory:
             csv_path = Path(temporary_directory) / "hr_employee_changes.csv"
             csv_path.write_text(
-                "EmployeeId,FirstName,LastName,Department,Salary,UpdatedAt,IsActive\n"
+                "EmployeeId,FirstName,LastName,Department,Salary,UpdatedDate,IsActive\n"
                 "42,Ada,Lovelace,Engineering,95000.00,2026-12-21T09:00:00+00:00,A\n",
                 encoding="utf-8",
             )
@@ -234,7 +275,7 @@ class IngestFormatTests(unittest.TestCase):
                 '{"EmployeeId":42,"IsActive":"D"}\n'
                 '{"EmployeeId":43,"FirstName":"Ada","LastName":"Lovelace",'
                 '"Department":"Engineering","Salary":95000.00,'
-                '"UpdatedAt":"2026-12-21T09:00:00+00:00","IsActive":"A"}\n'
+                '"UpdatedDate":"2026-12-21T09:00:00+00:00","IsActive":"A"}\n'
                 '{"EmployeeId":44,"Salary":96000.00,"IsActive":"A"}\n',
                 encoding="utf-8",
             )
@@ -253,6 +294,7 @@ class IngestFormatTests(unittest.TestCase):
         self.assertIn("Inserted or updated: 2", output.getvalue())
         self.assertIn("Deleted: 1", output.getvalue())
         self.assertIn("Unchanged: 0", output.getvalue())
+        self.assertEqual(output.getvalue().count("====================="), 1)
         calls = cursor.execute.call_args_list
         delete_call = next(call for call in calls if call.args[0] == DELETE_SQL)
         merge_call = next(call for call in calls if call.args[0] == MERGE_SQL)
@@ -275,11 +317,13 @@ class IngestFormatTests(unittest.TestCase):
         self.assertEqual(
             partial_update_call.args,
             (
-                "UPDATE de_interview.employees SET (salary) = (%s) "
+                "UPDATE de_interview.employees SET (salary) = (%s), "
+                "updated_at = CURRENT_TIMESTAMP "
                 "WHERE employee_id = %s AND (salary) IS DISTINCT FROM (%s)",
                 (Decimal("96000.00"), 44, Decimal("96000.00")),
             ),
         )
+        self.assertIn("updated_at = CURRENT_TIMESTAMP", MERGE_SQL)
 
     def test_load_uses_supplied_persistent_connection_without_closing_it(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
@@ -287,7 +331,7 @@ class IngestFormatTests(unittest.TestCase):
             jsonl_path.write_text(
                 '{"EmployeeId":43,"FirstName":"Ada","LastName":"Lovelace",'
                 '"Department":"Engineering","Salary":95000.00,'
-                '"UpdatedAt":"2026-12-21T09:00:00+00:00","IsActive":"A"}\n',
+                '"UpdatedDate":"2026-12-21T09:00:00+00:00","IsActive":"A"}\n',
                 encoding="utf-8",
             )
             connection = MagicMock()
@@ -331,10 +375,20 @@ class IngestFormatTests(unittest.TestCase):
         self.assertIn("Inserted or updated: 1", output.getvalue())
         self.assertIn("Skipped (unknown employee): 1", output.getvalue())
         self.assertIn("Unchanged: 0", output.getvalue())
+        self.assertEqual(output.getvalue().count("====================="), 1)
         self.assertIn(
             (EMPLOYEE_EXISTS_SQL, (99,)),
             [call.args for call in cursor.execute.call_args_list],
         )
+
+    def test_ingestion_prints_separator_when_loading_fails(self) -> None:
+        output = StringIO()
+
+        with patch("ingest.read_employees", side_effect=ValueError("invalid input")), redirect_stdout(output):
+            with self.assertRaisesRegex(ValueError, "invalid input"):
+                load_employees(Path("employees.csv"))
+
+        self.assertEqual(output.getvalue(), "=====================\n")
 
     def test_csv_rejects_missing_required_columns(self) -> None:
         contents = "EmployeeId,FirstName\n42,Ada\n"
