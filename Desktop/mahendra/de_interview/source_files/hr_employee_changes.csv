@@ -1,0 +1,6 @@
+EmployeeId,FirstName,LastName,Department,Salary,UpdatedDate,IsActive,Location
+9001,Asha,Patel,Engineering,88000.00,2026-11-27T09:00:00+00:00,A,Bangalore
+9002,Noah,Reed,Finance,76000.00,2026-11-27T09:00:00+00:00,A, Chennai
+9003,Mina,Cho,People,4440,2026-11-27T09:00:00+00:00,A, Hyderabad
+
+
